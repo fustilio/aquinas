@@ -3,27 +3,28 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { matches, parseConfig, parsePatch } from "../scripts/lib.mjs";
-import { weigh } from "../scripts/prudence.mjs";
+import { matches, parseConfig, parsePatch, type Level } from "../scripts/lib.ts";
+import { weigh, type Result } from "../scripts/prudence.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CLI = path.join(HERE, "../scripts/aquinas.mjs");
+const CLI = path.join(HERE, "../scripts/aquinas.ts");
 const SPEC = "# Greeting\n\n- R1: `greet` returns a greeting with the name.\n- R2: The old `hello` helper is gone.\n";
 
-function repo(t, { config, files = {} } = {}) {
+type Repo = ReturnType<typeof repo>;
+function repo(t: TestContext, { config, files = {} }: { config?: object; files?: Record<string, string> } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aq test ")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
   delete env.GITHUB_ACTIONS;
-  const sh = (cmd, args, input) => spawnSync(cmd, args, { cwd: dir, encoding: "utf8", env, input });
+  const sh = (cmd: string, args: string[], input?: string) => spawnSync(cmd, args, { cwd: dir, encoding: "utf8", env, input });
   const r = {
     dir,
-    git: (...a) => { const x = sh("git", a); assert.equal(x.status, 0, x.stderr); return x.stdout; },
-    write: (f, s) => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), typeof s === "string" ? s : JSON.stringify(s)); },
-    aq: (...a) => { const x = sh(process.execPath, [CLI, ...a]); return { code: x.status, out: x.stdout + x.stderr }; },
-    hook: (kind, input) => sh(process.execPath, [CLI, "hook", kind], JSON.stringify({ cwd: dir, ...input })).stdout,
+    git: (...a: string[]) => { const x = sh("git", a); assert.equal(x.status, 0, x.stderr); return x.stdout; },
+    write: (f: string, s: string | object) => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), typeof s === "string" ? s : JSON.stringify(s)); },
+    aq: (...a: string[]) => { const x = sh(process.execPath, [CLI, ...a]); return { code: x.status, out: x.stdout + x.stderr }; },
+    hook: (kind: string, input: object) => sh(process.execPath, [CLI, "hook", kind], JSON.stringify({ cwd: dir, ...input })).stdout,
   };
   r.git("init", "-q", "-b", "main");
   r.write("src/a.js", "export const hello = () => 'hi';\n");
@@ -34,12 +35,11 @@ function repo(t, { config, files = {} } = {}) {
   r.git("add", "-A"); r.git("commit", "-qm", "base"); r.git("checkout", "-qb", "work");
   return r;
 }
-const good = (r) => r.write("src/a.js", "export const greet = (name) => `Hello, ${name}`;\n");
-const REPORT = { requirements: [
-  { id: "R1", status: "met", evidence: [{ file: "src/a.js", line: 1, quote: "`Hello, ${name}`" }] },
-  { id: "R2", status: "met", evidence: [{ absent: "const hello" }] },
-] };
-function judgeAll(r, report = REPORT, attack = { findings: [] }) {
+const good = (r: Repo) => r.write("src/a.js", "export const greet = (name) => `Hello, ${name}`;\n");
+const R1 = { id: "R1", status: "met", evidence: [{ file: "src/a.js", line: 1, quote: "`Hello, ${name}`" }] };
+const R2 = { id: "R2", status: "met", evidence: [{ absent: "const hello" }] };
+const REPORT = { requirements: [R1, R2] };
+function judgeAll(r: Repo, report: object = REPORT, attack: object = { findings: [] }) {
   r.write(".aquinas/run/j.json", report); r.write(".aquinas/run/f.json", attack);
   return [r.aq("temperance"), r.aq("justice", "--report", ".aquinas/run/j.json"), r.aq("fortitude", "--attack", ".aquinas/run/f.json")];
 }
@@ -62,24 +62,23 @@ test("a clean change ships, and any later edit makes the verdict stale", (t) => 
 test("justice rejects false evidence and incomplete reports", (t) => {
   const r = repo(t);
   r.aq("prudence", "start", "--spec", "spec.md"); good(r);
-  const judge = (reqs) => { r.write(".aquinas/run/j.json", { requirements: reqs }); return r.aq("justice", "--report", ".aquinas/run/j.json"); };
-  const ok = REPORT.requirements;
-  assert.equal(judge([ok[0]]).code, 3);
-  assert.equal(judge([...ok, { id: "R9", status: "met" }]).code, 3);
+  const judge = (reqs: object[]) => { r.write(".aquinas/run/j.json", { requirements: reqs }); return r.aq("justice", "--report", ".aquinas/run/j.json"); };
+  assert.equal(judge([R1]).code, 3);
+  assert.equal(judge([R1, R2, { id: "R9", status: "met" }]).code, 3);
   for (const evidence of [undefined, [], [{ file: "src/a.js", quote: "return lies" }], [{ file: "src/a.js", quote: "}" }], [{ file: "../../etc/passwd", quote: "root:x:0" }],
     [{ file: "spec.md", quote: "returns a greeting" }], [{ absent: "Hello, " }], [{ run: "exit 0", output: "3 passed" }], [{ run: "echo 3 passed; exit 1", output: "3 passed" }]]) {
-    const x = judge([{ id: "R1", status: "met", evidence }, ok[1]]);
+    const x = judge([{ id: "R1", status: "met", evidence }, R2]);
     assert.equal(x.code, 1, JSON.stringify(evidence)); assert.match(x.out, /justice\/unproven/);
   }
-  assert.equal(judge([{ id: "R1", status: "met", evidence: [{ run: "echo 3 passed", output: "3 passed" }] }, ok[1]]).code, 0);
-  assert.equal(judge([{ id: "R1", status: "unmet" }, ok[1]]).code, 1);
-  assert.equal(judge([{ id: "R1", status: "unclear" }, ok[1]]).code, 2);
+  assert.equal(judge([{ id: "R1", status: "met", evidence: [{ run: "echo 3 passed", output: "3 passed" }] }, R2]).code, 0);
+  assert.equal(judge([{ id: "R1", status: "unmet" }, R2]).code, 1);
+  assert.equal(judge([{ id: "R1", status: "unclear" }, R2]).code, 2);
 });
 
 test("a symlink cannot smuggle in evidence from outside the repository", (t) => {
   const r = repo(t);
   good(r); fs.symlinkSync("/etc", path.join(r.dir, "link"));
-  r.write(".aquinas/run/j.json", { requirements: [{ id: "R1", status: "met", evidence: [{ file: "link/passwd", quote: "root:x:0:0" }] }, REPORT.requirements[1]] });
+  r.write(".aquinas/run/j.json", { requirements: [{ id: "R1", status: "met", evidence: [{ file: "link/passwd", quote: "root:x:0:0" }] }, R2] });
   assert.match(r.aq("justice", "--spec", "spec.md", "--report", ".aquinas/run/j.json").out, /outside the repository/);
 });
 
@@ -146,7 +145,7 @@ test("configured checks fail the change, and may not alter it", (t) => {
 test("scanner results are merged for changed files only", (t) => {
   const r = repo(t);
   good(r);
-  const at = (uri) => [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: 1 } } }];
+  const at = (uri: string) => [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: 1 } } }];
   r.write(".aquinas/run/s.sarif", { version: "2.1.0", runs: [{ tool: { driver: { name: "x", rules: [{ id: "sqli", defaultConfiguration: { level: "error" } }] } }, results: [
     { ruleId: "sqli", message: { text: "changed" }, locations: at("src/a.js") }, { ruleId: "sqli", message: { text: "elsewhere" }, locations: at("src/old.js") },
     { ruleId: "sqli", message: { text: "waved through" }, suppressions: [{ kind: "inSource" }], locations: at("src/a.js") },
@@ -180,7 +179,7 @@ test("a skip or a changed spec goes to a human", (t) => {
 
 test("failed rounds run out, and a repeated finding becomes a habit", (t) => {
   const r = repo(t, { config: { limits: { rounds: 2 } } });
-  const fail = { requirements: [{ id: "R1", status: "unmet" }, REPORT.requirements[1]] };
+  const fail = { requirements: [{ id: "R1", status: "unmet" }, R2] };
   r.aq("prudence", "start", "--spec", "spec.md"); good(r); judgeAll(r, fail);
   assert.match(r.aq("prudence", "decide").out, /^HOLD/); assert.match(r.aq("prudence", "decide").out, /^HOLD[^]*round 1/);
   r.write("src/b.js", "1;\n"); judgeAll(r, fail);
@@ -197,12 +196,12 @@ test("ci judges a pull request by the rules it started from", (t) => {
   const x = r.aq("ci", "--base", "main", "--out", ".aquinas/run/ci.sarif");
   assert.equal(x.code, 1);
   assert.match(x.out, /too-many-lines/); assert.match(x.out, /config\.json is protected/); assert.match(x.out, /check-failed/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(r.dir, ".aquinas/run/ci.sarif"))).version, "2.1.0");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.dir, ".aquinas/run/ci.sarif"), "utf8")).version, "2.1.0");
 });
 
 test("the edit hook asks about protected paths only where aquinas is set up", (t) => {
   const r = repo(t, { config: { protect: ["infra/**"] } });
-  const edit = (f, x = r) => x.hook("edit", { tool_input: { file_path: path.join(x.dir, f) } });
+  const edit = (f: string, x = r) => x.hook("edit", { tool_input: { file_path: path.join(x.dir, f) } });
   assert.match(edit("infra/new/x.tf"), /"permissionDecision":"ask"/);
   assert.match(edit(".aquinas/config.json"), /"ask"/);
   assert.equal(edit("src/a.js"), "");
@@ -230,9 +229,17 @@ test("odd file names, a dirty index and a repository without a run survive", (t)
   assert.equal(r.aq("nonsense").code, 3); assert.equal(r.aq("temperance", "--nope").code, 3);
 });
 
+test("a crash exits 3, so it can never read as a verdict", (t) => {
+  const r = repo(t);
+  good(r); r.write(".aquinas/run/state.json", "{}"); r.write(".aquinas/run/ledger.jsonl", "not json\n");
+  const x = r.aq("prudence", "habits");
+  assert.equal(x.code, 3); assert.match(x.out, /crashed/);
+});
+
 test("patch parsing is not fooled by lines that look like headers", () => {
   const [f, g] = parsePatch("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n--- a/evil\n+++ b/evil\n+diff --git a/q b/q\ndiff --git a/y b/y\nnew file mode 100644\n");
-  assert.equal(f.path, "x"); assert.equal(f.removed[0].text, "-- a/evil"); assert.equal(f.added.length, 2); assert.equal(g.status, "added");
+  assert.ok(f && g);
+  assert.equal(f.path, "x"); assert.equal(f.removed[0]?.text, "-- a/evil"); assert.equal(f.added.length, 2); assert.equal(g.status, "added");
 });
 
 test("a mistyped config is refused, not ignored", () => {
@@ -242,9 +249,10 @@ test("a mistyped config is refused, not ignored", () => {
 });
 
 test("no combination of findings turns a failure into a pass", () => {
-  const f = (level) => ({ fingerprint: "x", findings: level ? [{ level }] : [] });
-  for (const a of [null, "warning", "error"]) for (const b of [null, "warning", "error"]) for (const rounds of [0, 3]) {
-    const { verdict } = weigh({ results: { temperance: f(a), justice: f(b), fortitude: f() }, skips: { temperance: "x", justice: "x" }, fingerprint: "x", rounds, maxRounds: 3 });
+  const f = (level?: Level): Result => ({ fingerprint: "x", findings: level ? [{ level, rule: "r" }] : [] });
+  const levels: (Level | undefined)[] = [undefined, "warning", "error"];
+  for (const a of levels) for (const b of levels) for (const rounds of [0, 3]) {
+    const { verdict } = weigh({ results: { temperance: f(a), justice: f(b), fortitude: f() }, skips: { temperance: "x", justice: "x" }, fingerprint: "x", specChanged: false, rounds, maxRounds: 3 });
     assert.equal(verdict === "ship", !a && !b);
   }
 });

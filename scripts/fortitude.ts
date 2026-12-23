@@ -1,5 +1,5 @@
 import path from "node:path";
-import { finding, runShell, tail, UsageError } from "./lib.mjs";
+import { finding, isObject, runShell, tail, UsageError, type Change, type ChangedFile, type ChangedLine, type Check, type Finding } from "./lib.ts";
 
 const PROSE = /\.(md|mdx|txt|rst|adoc)$/i;
 const TEST = /(^|\/)(tests?|__tests__|spec|specs|e2e)\/|(^|\/)test_[^/]+\.py$|[._-](test|spec)\.[a-z]+$|_test\.(go|py|rb|exs?)$|(Test|Tests|IT)\.(java|kt|cs|scala)$/;
@@ -14,15 +14,15 @@ const PLACEHOLDER = /\b(?:todo|unimplemented)!\(|raise NotImplementedError|(?:Er
 const CI_SOFT = /continue-on-error:\s*true|allow_failure:\s*true|\|\|\s*(?:true|exit 0|:)\s*(?:$|["'#])|^\s*(?:-\s+)?if:\s*(?:false|\$\{\{\s*false\s*\}\})\s*$/;
 const THRESHOLD = /["']?\b(branches|functions|lines|statements|fail[-_]under|cov-fail-under|minimum|threshold|coverageThreshold)\b["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i;
 
-const count = (lines, re) => lines.filter((l) => re.test(l.text)).length;
+const count = (lines: ChangedLine[], re: RegExp): number => lines.filter((l) => re.test(l.text)).length;
 
 /** Did the change make a gate easier to pass? These are questions for a human, never verdicts. */
-export function weakenedGates(change) {
-  const out = [];
-  const ask = (rule, msg, f, line) => out.push(finding(`fortitude/${rule}`, "warning", msg, f.path, line));
+export function weakenedGates(change: Change): Finding[] {
+  const out: Finding[] = [];
+  const ask = (rule: string, msg: string, f: ChangedFile, line?: number): void => { out.push(finding(`fortitude/${rule}`, "warning", msg, f.path, line)); };
   const testsTouched = change.files.some((f) => TEST.test(f.path) && !SNAPSHOT.test(f.path));
   for (const f of change.files) {
-    const isTest = TEST.test(f.path) || TEST.test(f.oldPath ?? "");
+    const isTest = TEST.test(f.path) || TEST.test(f.oldPath);
     if (SNAPSHOT.test(f.path)) {
       if (f.status !== "added" && !testsTouched) ask("snapshot-accepted", "Snapshot changed and no test did. Is the new output right, or only accepted?", f, f.added[0]?.line);
       continue;
@@ -47,7 +47,7 @@ export function weakenedGates(change) {
       if (!isTest && PLACEHOLDER.test(l.text)) ask("placeholder", `Unfinished code: ${l.text.trim()}`, f, l.line);
       const now = THRESHOLD.exec(l.text);
       if (now) {
-        const was = f.removed.map((r) => THRESHOLD.exec(r.text)).find((m) => m && m[1].toLowerCase() === now[1].toLowerCase());
+        const was = f.removed.map((r) => THRESHOLD.exec(r.text)).find((m) => m?.[1]?.toLowerCase() === now[1]?.toLowerCase());
         if (was && Number(now[2]) < Number(was[2])) ask("threshold-lowered", `${now[1]} lowered from ${was[2]} to ${now[2]}.`, f, l.line);
       }
     }
@@ -55,7 +55,7 @@ export function weakenedGates(change) {
   return out;
 }
 
-export function runChecks(root, checks) {
+export function runChecks(root: string, checks: Check[]): Finding[] {
   return checks.flatMap((c) => {
     const r = runShell(root, c.run, c.timeout);
     if (r.status === 0) return [];
@@ -65,17 +65,23 @@ export function runChecks(root, checks) {
 }
 
 /** A reported break counts only if its command fails here, with the output the reporter promised. */
-export function reproduce(root, report) {
-  if (!Array.isArray(report?.findings)) throw new UsageError('the attack report needs a "findings" list (it may be empty)');
-  const kept = [], dropped = [];
-  for (const [i, f] of report.findings.entries()) {
-    for (const k of ["title", "run", "output"]) {
-      if (typeof f?.[k] !== "string" || !f[k].trim()) throw new UsageError(`attack finding ${i + 1} needs "${k}"`);
-    }
-    const r = runShell(root, f.run, 300);
-    const real = r.status !== 0 && ![126, 127].includes(r.status) && !r.timedOut && r.output.includes(f.output.trim());
-    if (real) kept.push(finding("fortitude/reproduced", "error", `${f.title}\nReproduce: ${f.run}`, f.file && path.posix.normalize(f.file), f.line));
-    else dropped.push(`${f.title} (${r.status === 0 ? "the command passed" : r.timedOut ? "the command timed out" : [126, 127].includes(r.status) ? "the command could not run" : "the promised output did not appear"})`);
+export function reproduce(root: string, report: unknown): { kept: Finding[]; dropped: string[] } {
+  if (!isObject(report) || !Array.isArray(report.findings)) throw new UsageError('the attack report needs a "findings" list (it may be empty)');
+  const kept: Finding[] = [], dropped: string[] = [];
+  for (const [i, raw] of report.findings.entries()) {
+    const f: unknown = raw;
+    const need = (k: "title" | "run" | "output"): string => {
+      const v = isObject(f) ? f[k] : undefined;
+      if (typeof v !== "string" || !v.trim()) throw new UsageError(`attack finding ${i + 1} needs "${k}"`);
+      return v;
+    };
+    const title = need("title"), run = need("run"), output = need("output");
+    const { file, line } = f as { file?: unknown; line?: unknown };
+    const r = runShell(root, run, 300);
+    const couldNotRun = r.status === 126 || r.status === 127;
+    const real = r.status !== 0 && !couldNotRun && !r.timedOut && r.output.includes(output.trim());
+    if (real) kept.push(finding("fortitude/reproduced", "error", `${title}\nReproduce: ${run}`, typeof file === "string" ? path.posix.normalize(file) : undefined, typeof line === "number" ? line : undefined));
+    else dropped.push(`${title} (${r.status === 0 ? "the command passed" : r.timedOut ? "the command timed out" : couldNotRun ? "the command could not run" : "the promised output did not appear"})`);
   }
   return { kept, dropped };
 }

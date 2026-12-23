@@ -9,7 +9,7 @@ description: "Drive a code change from request to verdict: agree the spec, build
 
 Prudence is the charioteer: it takes counsel, judges and then acts, and it is the only tool that calls the other three. It weighs their findings. It cannot overrule them.
 
-`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.mjs"`. If that path was not filled in, use `../../scripts/aquinas.mjs` relative to this file. Run it from the repository being changed.
+`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.ts"`. If that path was not filled in, use `../../scripts/aquinas.ts` relative to this file. Run it from the repository being changed.
 
 ## 1. Take counsel
 

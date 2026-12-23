@@ -21,4 +21,4 @@ runs:
       run: |
         args=(ci --fail-on "$FAIL_ON" --out "$OUT")
         if [ -n "$BASE" ]; then args+=(--base "$BASE"); fi
-        node "$GITHUB_ACTION_PATH/scripts/aquinas.mjs" "${args[@]}"
+        node "$GITHUB_ACTION_PATH/scripts/aquinas.ts" "${args[@]}"

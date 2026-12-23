@@ -9,7 +9,7 @@ description: "Check whether a change delivers what was asked: each requirement m
 
 Justice gives each person their due. The people who asked are owed every requirement, and the people who review are owed honest proof and no surprises.
 
-`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.mjs"`. If that path was not filled in, use `../../scripts/aquinas.mjs` relative to this file.
+`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.ts"`. If that path was not filled in, use `../../scripts/aquinas.ts` relative to this file.
 
 1. Find the spec: the one from `prudence start`, or a file the user names. List its requirements with `aquinas justice list --spec <file>`. If the requirements are unlabelled, propose labels and get the user's agreement first.
 2. Spawn a fresh `justice-judge` subagent (`aquinas:justice-judge` in Claude Code). Give it the spec path, the base branch and the path to write its report. Do not give it your reasoning or a summary of the change. The author never judges their own work.

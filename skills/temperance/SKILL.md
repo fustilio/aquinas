@@ -9,7 +9,7 @@ description: "Keep a change within limits: size, protected paths and failed roun
 
 Temperance moderates. An agent can always write more, so the limit has to come from somewhere else.
 
-`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.mjs"`. If that path was not filled in, use `../../scripts/aquinas.mjs` relative to this file.
+`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.ts"`. If that path was not filled in, use `../../scripts/aquinas.ts` relative to this file.
 
 Run `aquinas temperance`, then act on what it finds:
 

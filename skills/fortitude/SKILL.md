@@ -9,7 +9,7 @@ description: "Try to break a change and catch weakened gates: skipped tests, low
 
 For Aquinas, the chief act of fortitude is endurance, not attack: standing firm when giving way would be easier. Here that means the gates hold as well as the code.
 
-`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.mjs"`. If that path was not filled in, use `../../scripts/aquinas.mjs` relative to this file.
+`aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.ts"`. If that path was not filled in, use `../../scripts/aquinas.ts` relative to this file.
 
 1. Spawn a fresh `fortitude-adversary` subagent (`aquinas:fortitude-adversary` in Claude Code). Give it the spec path if there is one, the base branch and the path to write its report. Do not tell it which parts you are unsure of or sure of.
 2. Run any scanners the project already uses and save their output as SARIF, for example `semgrep scan --sarif --output .aquinas/run/semgrep.sarif`. Do not install new ones.

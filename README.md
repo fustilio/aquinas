@@ -15,7 +15,7 @@ It cannot overrule them. No command turns a failure into a pass.
 
 ## Install
 
-You need Node 20 or later and Git. There is nothing else to install.
+You need Node 22.18 or later and Git. Node runs the TypeScript directly, so there is nothing to build or install.
 
 **Claude Code**
 
@@ -117,6 +117,10 @@ Use `pull_request`, not `pull_request_target`, because the checks run code from 
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.
+
+## What comes next
+
+The four cardinal virtues are a proof of concept. Aquinas also describes parts of each virtue, such as foresight and caution within prudence. Those may become smaller tools later, once these four have proved useful.
 
 ## Credits
 

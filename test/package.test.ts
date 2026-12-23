@@ -3,10 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { VERSION } from "../scripts/lib.mjs";
+import { VERSION } from "../scripts/lib.ts";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
+const read = (f: string) => fs.readFileSync(path.join(ROOT, f), "utf8");
 
 test("every manifest carries the same version and description", () => {
   const all = ["package.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json"].map((f) => JSON.parse(read(f)));
@@ -17,16 +17,16 @@ test("each skill names itself and points at a CLI that exists", () => {
   for (const s of ["prudence", "justice", "fortitude", "temperance"]) {
     const text = read(`skills/${s}/SKILL.md`);
     assert.match(text, new RegExp(`^---\\nname: ${s}\\n`));
-    assert.ok(fs.existsSync(path.join(ROOT, "skills", s, "../../scripts/aquinas.mjs")));
-    assert.ok(text.includes("${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.mjs"));
+    assert.ok(fs.existsSync(path.join(ROOT, "skills", s, "../../scripts/aquinas.ts")));
+    assert.ok(text.includes("${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.ts"));
   }
 });
 
 test("every rule the code can raise is documented", () => {
   const docs = read("docs/findings.md");
   const code = ["temperance", "justice", "fortitude"].flatMap((t) => {
-    const src = read(`scripts/${t}.mjs`);
-    return [...src.matchAll(new RegExp(`"(${t}/[a-z-]+)"`, "g")), ...src.matchAll(/\bask\("([a-z-]+)"/g)].map((m) => (m[1].includes("/") ? m[1] : `${t}/${m[1]}`));
+    const src = read(`scripts/${t}.ts`);
+    return [...src.matchAll(new RegExp(`"(${t}/[a-z-]+)"`, "g")), ...src.matchAll(/\bask\("([a-z-]+)"/g)].map(([, rule = ""]) => (rule.includes("/") ? rule : `${t}/${rule}`));
   });
   assert.ok(code.length > 14);
   for (const rule of new Set(code)) assert.ok(docs.includes(`\`${rule}\``), `${rule} is missing from docs/findings.md`);

@@ -1,5 +1,8 @@
 {
   "limits": { "files": 20, "lines": 400, "rounds": 3 },
   "protect": [".github/workflows/**", "action.yml", "hooks/**"],
-  "checks": [{ "name": "test", "run": "npm test" }]
+  "checks": [
+    { "name": "types", "run": "npm run typecheck" },
+    { "name": "test", "run": "npm test" }
+  ]
 }

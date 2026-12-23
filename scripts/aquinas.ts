@@ -3,12 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import {
-  CONFIG, DEFAULTS, fromSarif, git, insideRepo, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, toSarif, UsageError, VERSION, writeJson,
-} from "./lib.mjs";
-import { isProtected, temperance } from "./temperance.mjs";
-import { reproduce, runChecks, weakenedGates } from "./fortitude.mjs";
-import { justice, readSpec } from "./justice.mjs";
-import { habits, JUDGES, loadResults, record, specChanged, weigh } from "./prudence.mjs";
+  CONFIG, DEFAULTS, errorText, fromSarif, git, insideRepo, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, toSarif, UsageError, VERSION, writeJson,
+  type Change, type Check, type Finding, type Judge, type Loose,
+} from "./lib.ts";
+import { isProtected, temperance } from "./temperance.ts";
+import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
+import { justice, readSpec } from "./justice.ts";
+import { habits, JUDGES, loadResults, record, specChanged, weigh, type Decision, type State } from "./prudence.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
 
@@ -27,47 +28,53 @@ const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
 Options: --base <ref>, --json
 Exit codes: 0 pass or ship, 1 hold, 2 ask a human, 3 could not run`;
 
-const say = (s = "") => process.stdout.write(`${s}\n`);
-const EXIT = { ship: 0, hold: 1, ask: 2 };
-const worst = (fs_) => (fs_.some((f) => f.level === "error") ? 1 : fs_.some((f) => f.level === "warning") ? 2 : 0);
+interface Options {
+  base?: string; spec?: string; report?: string; attack?: string; reason?: string; out?: string; "fail-on"?: string; sarif?: string[]; json?: boolean; help?: boolean;
+}
+type Command = (args: string[], opts: Options) => number;
+const isJudge = (s: string | undefined): s is Judge => (JUDGES as readonly (string | undefined)[]).includes(s);
 
-function show(findings) {
+const say = (s = ""): void => { process.stdout.write(`${s}\n`); };
+const EXIT = { ship: 0, hold: 1, ask: 2 };
+const worst = (found: Finding[]): number => (found.some((f) => f.level === "error") ? 1 : found.some((f) => f.level === "warning") ? 2 : 0);
+
+function show(findings: Finding[]): void {
   for (const f of findings) say(`  ${f.level === "error" ? "FAIL" : f.level === "warning" ? "ASK " : "note"}  ${f.file ? `${f.file}:${f.line}  ` : ""}${f.rule}\n        ${f.message.replace(/\n/g, "\n        ")}`);
 }
 
-function readText(root, file) {
+function readText(root: string, file: string): string {
   if (!fs.existsSync(path.resolve(root, file))) throw new UsageError(`file not found: ${file}`);
   return fs.readFileSync(path.resolve(root, file), "utf8");
 }
 
-function readInput(root, file) {
-  try { return JSON.parse(readText(root, file)); } catch (e) { throw e instanceof UsageError ? e : new UsageError(`${file} is not valid JSON: ${e.message}`); }
+function readInput(root: string, file: string): unknown {
+  try { return JSON.parse(readText(root, file)); } catch (e) { throw e instanceof UsageError ? e : new UsageError(`${file} is not valid JSON: ${errorText(e)}`); }
 }
 
-function context(opts, { needChange = true } = {}) {
+function context(opts: Options) {
   const root = repoRoot();
   const config = loadConfig(root);
-  const state = readJson(root, "state.json");
-  const change = needChange ? readChange(root, opts.base ?? state?.base ?? config.base) : null;
-  if (change?.empty) throw new UsageError(`nothing to judge: no changes against ${change.base}`);
+  const state = readJson<State>(root, "state.json");
+  const change = readChange(root, opts.base ?? state?.base ?? config.base);
+  if (change.empty) throw new UsageError(`nothing to judge: no changes against ${change.base}`);
   return { root, config, state, change };
 }
 
-function publish(root, tool, findings, change, opts, extra = {}) {
+function publish(root: string, tool: Judge, findings: Finding[], change: Change, opts: Options, extra: Loose = {}): void {
   const doc = toSarif(tool, findings, { fingerprint: change.fingerprint, ...extra });
   writeJson(root, `${tool}.sarif`, doc);
   if (opts.json) say(JSON.stringify(doc, null, 2));
 }
 
-const commands = {
+const commands: Record<string, Command> = {
   init() {
     const root = repoRoot();
     const p = path.join(root, CONFIG);
     if (fs.existsSync(p)) throw new UsageError(`${CONFIG} already exists`);
-    const checks = [];
+    const checks: Check[] = [];
     const pkg = path.join(root, "package.json");
     if (fs.existsSync(pkg)) {
-      const scripts = JSON.parse(fs.readFileSync(pkg, "utf8")).scripts ?? {};
+      const scripts = (JSON.parse(fs.readFileSync(pkg, "utf8")) as { scripts?: Record<string, string> }).scripts ?? {};
       const pm = ["bun.lock", "bun.lockb"].some((f) => fs.existsSync(path.join(root, f))) ? "bun" : fs.existsSync(path.join(root, "pnpm-lock.yaml")) ? "pnpm" : fs.existsSync(path.join(root, "yarn.lock")) ? "yarn" : "npm";
       for (const s of ["typecheck", "lint", "test"]) if (scripts[s] && !/no test specified/.test(scripts[s])) checks.push({ name: s, run: `${pm} run ${s}` });
     }
@@ -86,8 +93,8 @@ const commands = {
   },
 
   justice([sub], opts) {
-    const { root, state, change } = context(opts, { needChange: sub !== "list" });
-    const spec = opts.spec ?? state?.spec;
+    const root = repoRoot();
+    const spec = opts.spec ?? readJson<State>(root, "state.json")?.spec;
     if (!spec) throw new UsageError("no spec: pass --spec <file> or begin with prudence start");
     if (sub === "list") {
       const { reqs } = readSpec(root, spec);
@@ -96,6 +103,7 @@ const commands = {
     }
     if (sub) throw new UsageError(`unknown justice command: ${sub}`);
     if (!opts.report) throw new UsageError("justice needs --report <file>");
+    const { change } = context(opts);
     const { findings, total, met } = justice(root, spec, readInput(root, opts.report));
     publish(root, "justice", findings, change, opts, { spec, specHash: sha(fs.readFileSync(path.resolve(root, spec), "utf8")), met, total });
     if (!opts.json) { say(`justice: ${met} of ${total} requirement(s) met with proof, ${findings.length} finding(s)`); show(findings); }
@@ -105,7 +113,7 @@ const commands = {
   fortitude(_, opts) {
     const { root, config, change } = context(opts);
     const findings = weakenedGates(change);
-    let dropped = [];
+    let dropped: string[] = [];
     if (opts.attack) { const r = reproduce(root, readInput(root, opts.attack)); findings.push(...r.kept); dropped = r.dropped; }
     const changed = new Set(change.files.map((f) => f.path));
     for (const file of opts.sarif ?? []) {
@@ -152,28 +160,29 @@ const commands = {
       return 0;
     }
     const root = repoRoot();
-    const state = readJson(root, "state.json");
+    const state = readJson<State>(root, "state.json");
     if (!state) throw new UsageError("no run: begin with prudence start --spec <file>");
     if (sub === "end") { writeJson(root, "state.json", { ...state, active: false }); say(`Run ${state.id} ended.`); return 0; }
     if (sub === "skip") {
-      if (!JUDGES.includes(arg)) throw new UsageError(`skip one of: ${JUDGES.join(", ")}`);
+      if (!isJudge(arg)) throw new UsageError(`skip one of: ${JUDGES.join(", ")}`);
       if (!opts.reason?.trim()) throw new UsageError("a skip needs --reason");
-      state.skips[arg] = opts.reason.trim();
-      writeJson(root, "state.json", state);
-      say(`${arg} skipped: ${state.skips[arg]}. The verdict can no longer be "ship" without it.`);
+      const reason = opts.reason.trim();
+      writeJson(root, "state.json", { ...state, skips: { ...state.skips, [arg]: reason } });
+      say(`${arg} skipped: ${reason}. The verdict can no longer be "ship" without it.`);
       return 0;
     }
     if (sub !== "decide" && sub !== "status") throw new UsageError(`unknown prudence command: ${sub ?? "(none)"}`);
     const { config, change } = context(opts);
     const results = loadResults(root);
-    const holds = sub === "decide" ? state.holds : [...state.holds];
+    const holds = [...state.holds];
     const args = { results, skips: state.skips, fingerprint: change.fingerprint, specChanged: specChanged(root, state), maxRounds: config.limits.rounds };
+    const fresh = JUDGES.flatMap((t) => { const r = results[t]; return r?.fingerprint === change.fingerprint ? [r] : []; });
     // Only a judged failure uses up a round. Forgetting to run a tool does not.
-    const judgedFailure = JUDGES.some((t) => results[t]?.fingerprint === change.fingerprint && results[t].findings.some((f) => f.level === "error"));
+    const judgedFailure = fresh.some((r) => r.findings.some((f) => f.level === "error"));
     if (judgedFailure && !holds.includes(change.fingerprint)) holds.push(change.fingerprint);
     const { verdict, reasons } = weigh({ ...args, rounds: holds.length });
     if (sub === "decide") {
-      const rules = JUDGES.flatMap((t) => (results[t]?.fingerprint === change.fingerprint ? results[t].findings.map((f) => f.rule) : []));
+      const rules = fresh.flatMap((r) => r.findings.map((f) => f.rule));
       record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules });
       writeJson(root, "state.json", { ...state, holds, active: verdict === "hold" });
     }
@@ -198,8 +207,8 @@ const commands = {
     say(`aquinas ci: ${findings.length} finding(s) against ${change.base}`);
     show(findings);
     if (process.env.GITHUB_ACTIONS) {
-      const esc = (s) => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-      const prop = (s) => esc(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
+      const esc = (s: string) => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+      const prop = (s: string) => esc(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
       for (const f of findings) say(`::${f.level === "error" ? "error" : "warning"} ${f.file ? `file=${prop(f.file)},line=${f.line},` : ""}title=${prop(f.rule)}::${esc(f.message)}`);
     }
     return findings.some((f) => f.level === "error" || (failOn === "warning" && f.level === "warning")) ? 1 : 0;
@@ -207,32 +216,32 @@ const commands = {
 };
 
 /** Claude Code hooks. They stay silent unless the repository has opted in with a config or a run. */
-function hook(kind) {
-  let input;
-  try { input = JSON.parse(fs.readFileSync(0, "utf8")); } catch { return 0; }
-  let root;
+interface HookInput { cwd?: string; stop_hook_active?: boolean; tool_input?: { file_path?: string; notebook_path?: string } }
+function hook(kind: string | undefined): number {
+  let input: HookInput;
+  try { input = JSON.parse(fs.readFileSync(0, "utf8")) as HookInput; } catch { return 0; }
+  let root: string;
   try { root = repoRoot(input.cwd ?? process.cwd()); } catch { return 0; }
   if (kind === "edit") {
     if (!fs.existsSync(path.join(root, CONFIG))) return 0;
     const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
     if (!target) return 0;
     const rel = insideRepo(root, path.resolve(input.cwd ?? root, target));
-    let reason = null;
+    let reason: string | null = null;
     try { if (rel && isProtected(rel, loadConfig(root))) reason = `temperance: ${rel} is protected, so a human should approve this edit.`; }
-    catch (e) { reason = `temperance: ${e.message}. Fix the config before editing further.`; }
+    catch (e) { reason = `temperance: ${errorText(e)}. Fix the config before editing further.`; }
     if (reason) say(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: reason } }));
     return 0;
   }
   if (kind === "stop") {
     if (input.stop_hook_active) return 0;
     try {
-      const state = readJson(root, "state.json");
+      const state = readJson<State>(root, "state.json");
       if (!state?.active) return 0;
       const change = readChange(root, state.base);
       if (change.empty) return 0;
-      const last = readJson(root, "decision.json");
-      const settled = last?.fingerprint === change.fingerprint;
-      const reason = settled
+      const last = readJson<Decision>(root, "decision.json");
+      const reason = last?.fingerprint === change.fingerprint
         ? `prudence says hold: ${last.reasons.join("; ")}. Fix it and decide again, or tell the user plainly that the change is on hold.`
         : "prudence has not judged this version of the change. Run the tools and `prudence decide`, or tell the user plainly that it is unjudged.";
       say(JSON.stringify({ decision: "block", reason }));
@@ -242,29 +251,29 @@ function hook(kind) {
   return 0;
 }
 
-function main() {
+function main(): number {
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === "hook") return hook(rest[0]);
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") { say(HELP); return 0; }
   if (cmd === "--version") { say(VERSION); return 0; }
-  if (!Object.hasOwn(commands, cmd)) throw new UsageError(`unknown command: ${cmd}`);
-  let parsed;
-  try {
-    parsed = parseArgs({
+  const command = Object.hasOwn(commands, cmd) ? commands[cmd] : undefined;
+  if (!command) throw new UsageError(`unknown command: ${cmd}`);
+  const parse = () => parseArgs({
       args: rest, allowPositionals: true,
       options: {
         base: { type: "string" }, spec: { type: "string" }, report: { type: "string" }, attack: { type: "string" }, reason: { type: "string" },
         out: { type: "string" }, "fail-on": { type: "string" }, sarif: { type: "string", multiple: true }, json: { type: "boolean" }, help: { type: "boolean", short: "h" },
       },
-    });
-  } catch (e) { throw new UsageError(e.message); }
+  });
+  let parsed: ReturnType<typeof parse>;
+  try { parsed = parse(); } catch (e) { throw new UsageError(errorText(e)); }
   if (parsed.values.help) { say(HELP); return 0; }
-  return commands[cmd](parsed.positionals, parsed.values);
+  return command(parsed.positionals, parsed.values);
 }
 
 try { process.exitCode = main(); }
 catch (e) {
   // A crash must never look like a verdict, so it exits 3 like any other failure to run.
-  process.stderr.write(e instanceof UsageError ? `aquinas: ${e.message}\n` : `aquinas crashed: ${e.stack}\n`);
+  process.stderr.write(e instanceof UsageError ? `aquinas: ${e.message}\n` : `aquinas crashed: ${e instanceof Error ? e.stack : String(e)}\n`);
   process.exitCode = 3;
 }

@@ -6,9 +6,14 @@
   "description": "Four tools for judging agent-written changes, named for the cardinal virtues: prudence decides, justice checks the spec, fortitude tries to break it, temperance keeps it small.",
   "license": "MIT",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "typecheck": "tsc",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "~7.1.2"
   }
 }
