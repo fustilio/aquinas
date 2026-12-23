@@ -52,7 +52,7 @@ fortitude: 1 check(s) run, 2 finding(s)
         Links expire after 30 seconds, not 30 minutes
         Reproduce: node .aquinas/run/repros/early.mjs
 
-HOLD  bf6177bc8f03  round 1 of 3
+HOLD  bf6177bc8f03  round 1 of 3  against origin/main
 ```
 
 `justice` was satisfied by a true quote, `const TTL_MINUTES = 30`. `fortitude` was not. That is the case for having both.
