@@ -84,39 +84,51 @@ In Claude Code, two hooks add force. One asks you before the agent edits a prote
 }
 ```
 
-`limits`, `protect` and `checks` are all optional. The config file itself is always protected. Lockfiles and snapshots do not count towards size; change that with `uncounted`.
+Every key is optional. `base` means that branch on `origin` when there is one, so a stale local copy does no harm. The config file itself is always protected. Lockfiles and snapshots do not count towards size; change that with `uncounted`.
 
 Every tool writes [SARIF](https://sarifweb.azurewebsites.net/), and `fortitude` reads it, so results from Semgrep, CodeQL or Trivy can join the verdict. See [all findings](docs/findings.md).
 
-## Enforce it in CI
+## Make it your factory
 
-An agent can ignore a skill. It cannot ignore a required check.
+Aquinas supplies the judgement. You supply the rest. It has no opinion on your tracker, your build tools or how you ship, so it leaves a slot for each:
 
-```yaml
-on: pull_request
-permissions:
-  contents: read
-jobs:
-  aquinas:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      # Install what your checks need here.
-      - uses: fustilio/aquinas@main
+```json
+{
+  "stations": {
+    "intake": "the acme:linear skill, taking the oldest issue labelled ready",
+    "build": "the superpowers:test-driven-development skill",
+    "ship": "open a draft pull request with gh, with the verdict in the body",
+    "learn": "append the findings to docs/lessons.md"
+  },
+  "judges": [
+    { "name": "accessibility", "use": "the acme:a11y-review skill" }
+  ]
+}
 ```
 
-This runs `temperance`, the gate checks in `fortitude`, and your configured `checks`. It uses the config from the base branch, so a pull request cannot loosen its own rules. Failing checks fail the job; questions appear as warnings unless you set `fail-on: warning`. `justice` needs a model to read the spec, so it does not run in CI.
+Then ask for the next item, and repeat it with whatever loop or scheduler your agent offers:
 
-Use `pull_request`, not `pull_request_target`, because the checks run code from the pull request.
+```
+/aquinas:prudence next
+```
+
+It runs in your own agent session, so Aquinas never asks for an API key. An empty slot stays empty: `prudence` asks you and does not guess. See [Extending Aquinas](docs/extending.md).
+
+## Enforce it without an agent
+
+An agent can ignore a skill. To check every push, whoever makes it, install the gate in your clone. Ask your agent to "install the Aquinas gate", or run it yourself from a copy of this repository:
+
+```bash
+node /path/to/aquinas/scripts/aquinas.ts gate --install
+```
+
+It adds a Git pre-push hook that runs `temperance`, the gate checks in `fortitude`, and your configured `checks`. It uses the config the branch started from, so a branch cannot loosen its own rules. Failing checks stop the push; questions are only shown. If you already have a pre-push hook, it leaves yours alone and prints the line to add.
+
+Everything runs on your machine, with no hosted CI, credits or model calls. If you do have CI, run `aquinas gate --base <branch>` there too.
 
 ## Limits
 
-- **Local gates rely on cooperation.** An agent with a shell could forge a report or edit a file without the hook seeing. Only CI is a hard gate.
+- **Local gates rely on cooperation.** An agent with a shell could forge a report or edit a file without the hook seeing. The pre-push gate is harder to miss, but `git push --no-verify` skips it. Only a check on a machine the agent does not control is certain.
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.
