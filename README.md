@@ -84,7 +84,7 @@ In Claude Code, two hooks add force. One asks you before the agent edits a prote
 }
 ```
 
-Every key is optional. The config file itself is always protected. Lockfiles and snapshots do not count towards size; change that with `uncounted`.
+Every key is optional. `base` means that branch on `origin` when there is one, so a stale local copy does no harm. The config file itself is always protected. Lockfiles and snapshots do not count towards size; change that with `uncounted`.
 
 Every tool writes [SARIF](https://sarifweb.azurewebsites.net/), and `fortitude` reads it, so results from Semgrep, CodeQL or Trivy can join the verdict. See [all findings](docs/findings.md).
 

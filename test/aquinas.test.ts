@@ -246,6 +246,27 @@ test("odd file names, a dirty index and a repository without a run survive", (t)
   assert.equal(r.aq("nonsense").code, 3); assert.equal(r.aq("temperance", "--nope").code, 3);
 });
 
+test("a gitignored run folder does not stop later runs, and never counts as part of the change", (t) => {
+  for (const files of [{ ".gitignore": ".aquinas/run/\n" }, { ".aquinas/run/old.json": "{}\n" }] as Record<string, string>[]) {
+    const r = repo(t, { files });
+    good(r); r.write(".aquinas/run/old.json", "{\"edited\":true}\n");
+    for (const _ of [1, 2]) { const x = r.aq("temperance"); assert.equal(x.code, 0, x.out); assert.match(x.out, /1 file\(s\), 2 line/); }
+  }
+});
+
+test("a named base means the remote branch when the local copy is stale, and other refs mean themselves", (t) => {
+  const r = repo(t);
+  const remote = fs.mkdtempSync(path.join(os.tmpdir(), "aq-remote-"));
+  t.after(() => fs.rmSync(remote, { recursive: true, force: true }));
+  r.git("init", "-q", "--bare", remote); r.git("remote", "add", "origin", remote);
+  r.write("src/upstream.js", "1\n"); r.git("add", "-A"); r.git("commit", "-qm", "upstream");
+  r.git("push", "-q", "origin", "work:main"); r.git("fetch", "-q", "origin"); r.git("remote", "set-head", "origin", "main");
+  r.write("src/mine.js", "1\n"); r.git("add", "-A"); r.git("commit", "-qm", "mine");
+  assert.match(r.aq("temperance", "--base", "main").out, /1 file\(s\)/);
+  assert.match(r.aq("temperance", "--base", r.git("rev-parse", "main").trim()).out, /2 file\(s\)/);
+  assert.match(r.aq("temperance", "--base", "HEAD").out, /nothing to judge/);
+});
+
 test("a judge the team adds can hold a change, and cannot be forgotten", (t) => {
   const r = repo(t, { config: { judges: [{ name: "house-style", use: "the acme:style skill" }] } });
   r.aq("prudence", "start", "--spec", "spec.md"); good(r); judgeAll(r);

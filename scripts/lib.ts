@@ -122,8 +122,11 @@ export function loadConfig(root: string): Config {
 export function resolveBase(root: string, wanted?: string): string {
   const exists = (ref: string) => git(root, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { allowFail: true }).status === 0;
   if (wanted) {
+    // A local copy of a branch is often stale, which would blame this change for other people's work.
+    // Only branch names go to the remote: "HEAD" must not become origin/HEAD.
+    const remote = exists(`refs/remotes/origin/${wanted}`);
+    if (remote && (exists(`refs/heads/${wanted}`) || !exists(wanted))) return `origin/${wanted}`;
     if (exists(wanted)) return wanted;
-    if (exists(`origin/${wanted}`)) return `origin/${wanted}`;
     throw new UsageError(`base "${wanted}" does not exist here (fetch it first)`);
   }
   for (const ref of ["origin/HEAD", "origin/main", "origin/master", "main", "master"]) if (exists(ref)) return ref;
@@ -140,7 +143,9 @@ export function readChange(root: string, baseRef?: string): Change {
   try {
     const env = { GIT_INDEX_FILE: path.join(tmp, "index") };
     git(root, ["read-tree", "HEAD"], { env });
-    git(root, ["add", "-A", "--", ".", `:(exclude)${RUN_DIR}`], { env });
+    // Git refuses an exclude pathspec that names an ignored folder, so add everything and then undo the run folder.
+    git(root, ["add", "-A", "--", "."], { env });
+    git(root, ["reset", "-q", "HEAD", "--", RUN_DIR], { env });
     const tree = git(root, ["write-tree"], { env }).stdout.trim();
     const flags = ["-c", "core.quotepath=off", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--src-prefix=a/", "--dst-prefix=b/", from, tree];
     const full = git(root, [...flags.slice(0, -2), "--binary", "--full-index", from, tree]).stdout;
