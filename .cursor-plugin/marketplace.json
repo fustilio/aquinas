@@ -1,0 +1,16 @@
+{
+  "name": "aquinas",
+  "owner": {
+    "name": "Francis Lee"
+  },
+  "metadata": {
+    "description": "The Aquinas plugin for judging agent-written changes"
+  },
+  "plugins": [
+    {
+      "name": "aquinas",
+      "source": "./",
+      "description": "Four tools for judging agent-written changes, named for the cardinal virtues: prudence decides, justice checks the spec, fortitude tries to break it, temperance keeps it small."
+    }
+  ]
+}

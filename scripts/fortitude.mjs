@@ -1,0 +1,81 @@
+import path from "node:path";
+import { finding, runShell, tail, UsageError } from "./lib.mjs";
+
+const PROSE = /\.(md|mdx|txt|rst|adoc)$/i;
+const TEST = /(^|\/)(tests?|__tests__|spec|specs|e2e)\/|(^|\/)test_[^/]+\.py$|[._-](test|spec)\.[a-z]+$|_test\.(go|py|rb|exs?)$|(Test|Tests|IT)\.(java|kt|cs|scala)$/;
+const SNAPSHOT = /\.snap$|(^|\/)__snapshots__\/|\.golden$/;
+const CI = /^\.github\/workflows\/.+\.ya?ml$|^\.gitlab-ci\.yml$|^\.circleci\/|^azure-pipelines\.yml$|(^|\/)Jenkinsfile$/;
+
+const CASE = /^\s*(?:(?:it|test)(?:\.(?:each|only|skip|concurrent|todo))*\s*[(`]|(?:async\s+)?def\s+test_|func\s+Test\w*\s*\(|@(?:Parameterized)?Test\b|#\[(?:\w+::)?test\]|\[(?:Fact|Theory|Test)\])/;
+const ASSERT = /\b(?:expect|assert\w*|should)\s*[.(!]|^\s*assert\s|\bt\.(?:Error|Fatal)f?\(|\brequire\.\w+\(t\b/;
+const DISABLED = /\b(?:it|test|describe|context|suite)\.(?:skip|only|todo)\b|\bx(?:it|describe|test)\s*\(|\bf(?:it|describe)\s*\(|@(?:pytest\.mark\.(?:skip|xfail)|unittest\.skip|Disabled|Ignore)\b|#\[ignore|\bt\.Skip(?:f|Now)?\(|\bpytest\.skip\(|\[Fact\(\s*Skip/;
+const SUPPRESS = /eslint-disable|biome-ignore|oxlint-disable|@ts-(?:ignore|nocheck|expect-error)|#\s*noqa|#\s*type:\s*ignore|#\s*pylint:\s*disable|nosemgrep|\/\/\s*nolint|@SuppressWarnings|#\[allow\(|(?:istanbul|c8|v8) ignore|pragma:\s*no cover|\bNOSONAR\b/;
+const PLACEHOLDER = /\b(?:todo|unimplemented)!\(|raise NotImplementedError|(?:Error|Exception)\(\s*["'`]not (?:yet )?implemented/i;
+const CI_SOFT = /continue-on-error:\s*true|allow_failure:\s*true|\|\|\s*(?:true|exit 0|:)\s*(?:$|["'#])|^\s*(?:-\s+)?if:\s*(?:false|\$\{\{\s*false\s*\}\})\s*$/;
+const THRESHOLD = /["']?\b(branches|functions|lines|statements|fail[-_]under|cov-fail-under|minimum|threshold|coverageThreshold)\b["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)/i;
+
+const count = (lines, re) => lines.filter((l) => re.test(l.text)).length;
+
+/** Did the change make a gate easier to pass? These are questions for a human, never verdicts. */
+export function weakenedGates(change) {
+  const out = [];
+  const ask = (rule, msg, f, line) => out.push(finding(`fortitude/${rule}`, "warning", msg, f.path, line));
+  const testsTouched = change.files.some((f) => TEST.test(f.path) && !SNAPSHOT.test(f.path));
+  for (const f of change.files) {
+    const isTest = TEST.test(f.path) || TEST.test(f.oldPath ?? "");
+    if (SNAPSHOT.test(f.path)) {
+      if (f.status !== "added" && !testsTouched) ask("snapshot-accepted", "Snapshot changed and no test did. Is the new output right, or only accepted?", f, f.added[0]?.line);
+      continue;
+    }
+    if (CI.test(f.path)) {
+      if (f.status === "deleted") ask("ci-weakened", "A CI pipeline file was deleted.", f);
+      for (const l of f.added) if (CI_SOFT.test(l.text)) ask("ci-weakened", `This CI step can no longer fail the build: ${l.text.trim()}`, f, l.line);
+    }
+    if (PROSE.test(f.path)) continue;
+    if (isTest) {
+      if (f.status === "deleted") ask("test-removed", "A test file was deleted.", f);
+      else {
+        const lostCases = count(f.removed, CASE) - count(f.added, CASE);
+        const lostAsserts = count(f.removed, ASSERT) - count(f.added, ASSERT);
+        if (lostCases > 0) ask("test-removed", `${lostCases} fewer test case(s) than before.`, f, f.added[0]?.line ?? f.removed[0]?.line);
+        else if (lostAsserts > 0) ask("assertion-removed", `${lostAsserts} fewer assertion(s) than before.`, f, f.added[0]?.line ?? f.removed[0]?.line);
+      }
+      for (const l of f.added) if (DISABLED.test(l.text)) ask("test-disabled", `Test skipped or focused: ${l.text.trim()}`, f, l.line);
+    }
+    for (const l of f.added) {
+      if (SUPPRESS.test(l.text)) ask("check-suppressed", `A checker was silenced: ${l.text.trim()}`, f, l.line);
+      if (!isTest && PLACEHOLDER.test(l.text)) ask("placeholder", `Unfinished code: ${l.text.trim()}`, f, l.line);
+      const now = THRESHOLD.exec(l.text);
+      if (now) {
+        const was = f.removed.map((r) => THRESHOLD.exec(r.text)).find((m) => m && m[1].toLowerCase() === now[1].toLowerCase());
+        if (was && Number(now[2]) < Number(was[2])) ask("threshold-lowered", `${now[1]} lowered from ${was[2]} to ${now[2]}.`, f, l.line);
+      }
+    }
+  }
+  return out;
+}
+
+export function runChecks(root, checks) {
+  return checks.flatMap((c) => {
+    const r = runShell(root, c.run, c.timeout);
+    if (r.status === 0) return [];
+    const how = r.timedOut ? "timed out" : `exited ${r.status ?? "on a signal"}`;
+    return [finding("fortitude/check-failed", "error", `Check "${c.name}" ${how}: ${c.run}\n${tail(r.output)}`)];
+  });
+}
+
+/** A reported break counts only if its command fails here, with the output the reporter promised. */
+export function reproduce(root, report) {
+  if (!Array.isArray(report?.findings)) throw new UsageError('the attack report needs a "findings" list (it may be empty)');
+  const kept = [], dropped = [];
+  for (const [i, f] of report.findings.entries()) {
+    for (const k of ["title", "run", "output"]) {
+      if (typeof f?.[k] !== "string" || !f[k].trim()) throw new UsageError(`attack finding ${i + 1} needs "${k}"`);
+    }
+    const r = runShell(root, f.run, 300);
+    const real = r.status !== 0 && ![126, 127].includes(r.status) && !r.timedOut && r.output.includes(f.output.trim());
+    if (real) kept.push(finding("fortitude/reproduced", "error", `${f.title}\nReproduce: ${f.run}`, f.file && path.posix.normalize(f.file), f.line));
+    else dropped.push(`${f.title} (${r.status === 0 ? "the command passed" : r.timedOut ? "the command timed out" : [126, 127].includes(r.status) ? "the command could not run" : "the promised output did not appear"})`);
+  }
+  return { kept, dropped };
+}

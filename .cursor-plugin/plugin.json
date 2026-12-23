@@ -1,0 +1,23 @@
+{
+  "name": "aquinas",
+  "displayName": "Aquinas",
+  "version": "0.1.0",
+  "description": "Four tools for judging agent-written changes, named for the cardinal virtues: prudence decides, justice checks the spec, fortitude tries to break it, temperance keeps it small.",
+  "author": {
+    "name": "Francis Lee",
+    "url": "https://github.com/fustilio"
+  },
+  "homepage": "https://github.com/fustilio/aquinas",
+  "repository": "https://github.com/fustilio/aquinas",
+  "license": "MIT",
+  "keywords": [
+    "software-factory",
+    "evaluation",
+    "gates",
+    "code-review",
+    "sarif",
+    "skills"
+  ],
+  "skills": "./skills/",
+  "agents": "./agents/"
+}

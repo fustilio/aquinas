@@ -1,0 +1,4 @@
+node_modules/
+.aquinas/run/
+evals/results/
+.DS_Store
