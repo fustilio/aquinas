@@ -232,8 +232,8 @@ const commands: Record<string, Command> = {
       record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules });
       writeJson(root, "state.json", { ...state, holds, active: verdict === "hold" });
     }
-    if (opts.json) say(JSON.stringify({ verdict, reasons, fingerprint: change.fingerprint, rounds: holds.length }, null, 2));
-    else { say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}`); for (const r of reasons) say(`  - ${r}`); }
+    if (opts.json) say(JSON.stringify({ verdict, reasons, base: change.base, fingerprint: change.fingerprint, rounds: holds.length }, null, 2));
+    else { say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}  against ${change.base}`); for (const r of reasons) say(`  - ${r}`); }
     return EXIT[verdict];
   },
 

@@ -267,6 +267,16 @@ test("a named base means the remote branch when the local copy is stale, and oth
   assert.match(r.aq("temperance", "--base", "HEAD").out, /nothing to judge/);
 });
 
+test("status and decide name the base the change is judged against", (t) => {
+  const r = repo(t);
+  r.git("update-ref", "refs/remotes/origin/main", "main");
+  r.aq("prudence", "start", "--spec", "spec.md", "--base", "main"); good(r);
+  for (const sub of ["status", "decide"]) {
+    assert.match(r.aq("prudence", sub).out, /^HOLD .* against origin\/main\n/);
+    assert.equal(JSON.parse(r.aq("prudence", sub, "--json").out).base, "origin/main");
+  }
+});
+
 test("a judge the team adds can hold a change, and cannot be forgotten", (t) => {
   const r = repo(t, { config: { judges: [{ name: "house-style", use: "the acme:style skill" }] } });
   r.aq("prudence", "start", "--spec", "spec.md"); good(r); judgeAll(r);
