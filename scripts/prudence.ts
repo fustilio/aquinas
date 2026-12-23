@@ -1,25 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fromSarif, readJson, RUN_DIR, sha, writeJson, type Finding, type Judge, type SarifLog } from "./lib.ts";
+import { fromSarif, readJson, RUN_DIR, sha, writeJson, type CustomJudge, type Finding, type Judge, type SarifLog } from "./lib.ts";
 
 export type Verdict = "ship" | "hold" | "ask";
 export interface Result { fingerprint?: string; incomplete?: string; findings: Pick<Finding, "level" | "rule">[] }
-export type Results = Partial<Record<Judge, Result>>;
-export type Skips = Partial<Record<Judge, string>>;
+export type Results = Partial<Record<string, Result>>;
+export type Skips = Partial<Record<string, string>>;
 export interface State { id: string; active: boolean; spec: string; specHash: string; base: string; skips: Skips; holds: string[] }
 export interface Decision { run: string; at: string; verdict: Verdict; fingerprint: string; reasons: string[]; rules: string[] }
-interface Scales { results: Results; skips: Skips; fingerprint: string; specChanged: boolean; rounds: number; maxRounds: number }
+interface Scales { judges: readonly string[]; results: Results; skips: Skips; fingerprint: string; specChanged: boolean; rounds: number; maxRounds: number }
 
 export const JUDGES: readonly Judge[] = ["temperance", "justice", "fortitude"];
+
+/** The three built-in judges, then the team's own. Custom judges add to the bench; they never replace it. */
+export const bench = (custom: readonly CustomJudge[]): string[] => [...JUDGES, ...custom.map((j) => j.name)];
+export const resultFile = (judge: string): string => ((JUDGES as readonly string[]).includes(judge) ? `${judge}.sarif` : `judge-${judge}.sarif`);
 
 /**
  * Prudence weighs; it never acquits. There is deliberately no argument that turns
  * a failure into a pass: errors hold, and anything unsettled goes to a human.
  */
-export function weigh({ results, skips, fingerprint, specChanged, rounds, maxRounds }: Scales): { verdict: Verdict; reasons: string[] } {
+export function weigh({ judges, results, skips, fingerprint, specChanged, rounds, maxRounds }: Scales): { verdict: Verdict; reasons: string[] } {
   const reasons: string[] = [];
   let hold = false, ask = false;
-  for (const tool of JUDGES) {
+  for (const tool of judges) {
     const r = results[tool];
     if (r?.fingerprint !== fingerprint && skips[tool]) { ask = true; reasons.push(`${tool} was skipped: ${skips[tool]}`); continue; }
     if (r?.fingerprint !== fingerprint) { hold = true; reasons.push(r ? `${tool} judged an older version of this change; run it again` : `${tool} has not run`); continue; }
@@ -34,14 +38,14 @@ export function weigh({ results, skips, fingerprint, specChanged, rounds, maxRou
   return { verdict: hold ? "hold" : ask ? "ask" : "ship", reasons };
 }
 
-export function loadResults(root: string): Results {
+export function loadResults(root: string, judges: readonly string[]): Results {
   const out: Results = {};
-  for (const tool of JUDGES) {
-    const doc = readJson<SarifLog>(root, `${tool}.sarif`);
+  for (const tool of judges) {
+    const doc = readJson<SarifLog>(root, resultFile(tool));
     if (!doc) continue;
     const props = doc.runs?.[0]?.properties ?? {};
     const text = (v: unknown) => (typeof v === "string" ? v : undefined);
-    out[tool] = { fingerprint: text(props.fingerprint), incomplete: text(props.incomplete), findings: fromSarif(JSON.stringify(doc), `${tool}.sarif`) };
+    out[tool] = { fingerprint: text(props.fingerprint), incomplete: text(props.incomplete), findings: fromSarif(JSON.stringify(doc), resultFile(tool)) };
   }
   return out;
 }

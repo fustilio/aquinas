@@ -6,13 +6,18 @@ import path from "node:path";
 
 export const RUN_DIR = ".aquinas/run";
 export const CONFIG = ".aquinas/config.json";
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 export class UsageError extends Error {}
 
 export type Level = "error" | "warning" | "note";
 export type Judge = "temperance" | "justice" | "fortitude";
 export interface Finding { rule: string; level: Level; message: string; file?: string; line?: number }
+/** Places where a team plugs in its own way of working. Aquinas never assumes a tool for any of them. */
+export const STATIONS = ["intake", "build", "ship", "learn"] as const;
+export type Station = (typeof STATIONS)[number];
+/** A judge the team brings. "use" tells the agent how to run it; its SARIF is weighed like any other. */
+export interface CustomJudge { name: string; use: string }
 export interface Check { name: string; run: string; timeout?: number }
 export interface Config {
   base?: string;
@@ -20,6 +25,8 @@ export interface Config {
   protect: string[];
   uncounted: string[];
   checks: Check[];
+  stations: Partial<Record<Station, string>>;
+  judges: CustomJudge[];
 }
 export interface ChangedLine { line: number; text: string }
 export interface ChangedFile {
@@ -40,6 +47,8 @@ export const DEFAULTS: Config = {
   protect: [".github/workflows/**"],
   uncounted: ["**/package-lock.json", "**/*.lock", "**/*.lockb", "**/pnpm-lock.yaml", "**/*.snap"],
   checks: [],
+  stations: {},
+  judges: [],
 };
 
 interface GitOptions { env?: Record<string, string>; allowFail?: boolean }
@@ -63,7 +72,7 @@ export function parseConfig(text: string, where = CONFIG): Config {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new UsageError(`${where} is not valid JSON: ${errorText(e)}`); }
   if (!isObject(raw)) throw new UsageError(`${where} must be an object`);
-  const known = new Set(["base", "limits", "protect", "uncounted", "checks", "$schema"]);
+  const known = new Set(["base", "limits", "protect", "uncounted", "checks", "stations", "judges", "$schema"]);
   for (const k of Object.keys(raw)) if (!known.has(k)) throw new UsageError(`${where}: unknown key "${k}"`);
   if (raw.base !== undefined && typeof raw.base !== "string") throw new UsageError(`${where}: "base" must be a string`);
   if (raw.limits !== undefined && !isObject(raw.limits)) throw new UsageError(`${where}: "limits" must be an object`);
@@ -85,7 +94,24 @@ export function parseConfig(text: string, where = CONFIG): Config {
     if (c.timeout !== undefined && !(typeof c.timeout === "number" && Number.isFinite(c.timeout) && c.timeout > 0)) throw new UsageError(`${where}: check "${c.name}" has an invalid timeout`);
     return { name: c.name, run: c.run, timeout: c.timeout };
   });
-  return { base: raw.base, limits, protect: patterns("protect"), uncounted: patterns("uncounted"), checks };
+  const stations: Config["stations"] = {};
+  if (raw.stations !== undefined && !isObject(raw.stations)) throw new UsageError(`${where}: "stations" must be an object`);
+  for (const [k, v] of Object.entries(raw.stations ?? {})) {
+    const station = STATIONS.find((s) => s === k);
+    if (!station) throw new UsageError(`${where}: unknown station "${k}"; use ${STATIONS.join(", ")}`);
+    if (typeof v !== "string" || !v.trim()) throw new UsageError(`${where}: stations.${k} must say what to use, in words`);
+    stations[station] = v.trim();
+  }
+  const rawJudges = raw.judges ?? [];
+  if (!Array.isArray(rawJudges)) throw new UsageError(`${where}: "judges" must be a list`);
+  const judges: CustomJudge[] = [];
+  for (const j of rawJudges as unknown[]) {
+    if (!isObject(j) || typeof j.name !== "string" || typeof j.use !== "string" || !j.use.trim()) throw new UsageError(`${where}: each judge needs "name" and "use"`);
+    if (!/^[a-z][a-z0-9-]*$/.test(j.name)) throw new UsageError(`${where}: judge name "${j.name}" must be lowercase words joined by hyphens`);
+    if (["prudence", "justice", "fortitude", "temperance"].includes(j.name) || judges.some((o) => o.name === j.name)) throw new UsageError(`${where}: judge name "${j.name}" is already taken`);
+    judges.push({ name: j.name, use: j.use.trim() });
+  }
+  return { base: raw.base, limits, protect: patterns("protect"), uncounted: patterns("uncounted"), checks, stations, judges };
 }
 
 export function loadConfig(root: string): Config {
@@ -98,7 +124,7 @@ export function resolveBase(root: string, wanted?: string): string {
   if (wanted) {
     if (exists(wanted)) return wanted;
     if (exists(`origin/${wanted}`)) return `origin/${wanted}`;
-    throw new UsageError(`base "${wanted}" does not exist here (in CI, fetch the full history)`);
+    throw new UsageError(`base "${wanted}" does not exist here (fetch it first)`);
   }
   for (const ref of ["origin/HEAD", "origin/main", "origin/master", "main", "master"]) if (exists(ref)) return ref;
   throw new UsageError("could not find a base branch; pass --base <ref>");

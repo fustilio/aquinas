@@ -9,5 +9,7 @@
 | No finding or option can turn a failure into a pass | `test/aquinas.test.ts` |
 | Every rule the script raises is in `docs/findings.md` | `test/package.test.ts` |
 | All manifests share one version and description | `test/package.test.ts` |
+| A judge that a team adds must run, and cannot replace a built-in one | `test/aquinas.test.ts` |
+| Aquinas names slots, never the tools that fill them, and never takes an API key | Review |
 | Gate rules stay warnings, because some relaxations are right | Review |
 | Changes to a skill's wording are tried with a real agent before release | Review |

@@ -6,7 +6,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { matches, parseConfig, parsePatch, type Level } from "../scripts/lib.ts";
-import { weigh, type Result } from "../scripts/prudence.ts";
+import { bench, weigh, type Result } from "../scripts/prudence.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(HERE, "../scripts/aquinas.ts");
@@ -17,7 +17,6 @@ function repo(t: TestContext, { config, files = {} }: { config?: object; files?:
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aq test ")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
-  delete env.GITHUB_ACTIONS;
   const sh = (cmd: string, args: string[], input?: string) => spawnSync(cmd, args, { cwd: dir, encoding: "utf8", env, input });
   const r = {
     dir,
@@ -189,14 +188,32 @@ test("failed rounds run out, and a repeated finding becomes a habit", (t) => {
   assert.match(r.aq("prudence", "habits").out, /2 runs {2}justice\/unmet/);
 });
 
-test("ci judges a pull request by the rules it started from", (t) => {
+test("the gate judges a branch by the rules it started from", (t) => {
   const r = repo(t, { config: { limits: { lines: 2 }, checks: [{ name: "unit", run: "exit 1" }] } });
   r.write(".aquinas/config.json", { limits: { lines: 9999 }, checks: [] }); r.write("src/b.js", "1\n2\n3\n");
   r.git("add", "-A"); r.git("commit", "-qm", "loosen");
-  const x = r.aq("ci", "--base", "main", "--out", ".aquinas/run/ci.sarif");
+  const x = r.aq("gate", "--base", "main", "--out", ".aquinas/run/gate.sarif");
   assert.equal(x.code, 1);
   assert.match(x.out, /too-many-lines/); assert.match(x.out, /config\.json is protected/); assert.match(x.out, /check-failed/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(r.dir, ".aquinas/run/ci.sarif"), "utf8")).version, "2.1.0");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r.dir, ".aquinas/run/gate.sarif"), "utf8")).version, "2.1.0");
+});
+
+test("the installed gate stops a bad push and lets a good one through", (t) => {
+  const r = repo(t, { config: { checks: [{ name: "unit", run: "test ! -f broken" }] } });
+  const remote = fs.mkdtempSync(path.join(os.tmpdir(), "aq-remote-"));
+  t.after(() => fs.rmSync(remote, { recursive: true, force: true }));
+  r.git("init", "-q", "--bare", remote); r.git("remote", "add", "origin", remote);
+  assert.equal(r.aq("gate", "--install").code, 0); assert.match(r.aq("gate", "--install").out, /already installed/);
+  const push = () => spawnSync("git", ["push", "-q", "origin", "work"], { cwd: r.dir, encoding: "utf8" });
+  r.write("broken", "x"); r.git("add", "-A"); r.git("commit", "-qm", "bad");
+  const bad = push();
+  assert.notEqual(bad.status, 0); assert.match(bad.stdout + bad.stderr, /check-failed/);
+  r.git("rm", "-q", "broken"); r.git("commit", "-qm", "good");
+  assert.equal(push().status, 0);
+  const own = repo(t);
+  own.write(".git/hooks/pre-push", "#!/bin/sh\nexit 0\n");
+  const kept = own.aq("gate", "--install");
+  assert.equal(kept.code, 3); assert.match(kept.out, /already exists[^]*Add this line/);
 });
 
 test("the edit hook asks about protected paths only where aquinas is set up", (t) => {
@@ -229,6 +246,33 @@ test("odd file names, a dirty index and a repository without a run survive", (t)
   assert.equal(r.aq("nonsense").code, 3); assert.equal(r.aq("temperance", "--nope").code, 3);
 });
 
+test("a judge the team adds can hold a change, and cannot be forgotten", (t) => {
+  const r = repo(t, { config: { judges: [{ name: "house-style", use: "the acme:style skill" }] } });
+  r.aq("prudence", "start", "--spec", "spec.md"); good(r); judgeAll(r);
+  assert.match(r.aq("prudence", "decide").out, /^HOLD[^]*house-style has not run/);
+  const result = (results: object[]) => { r.write(".aquinas/run/h.sarif", { version: "2.1.0", runs: [{ results }] }); return r.aq("judge", "house-style", "--sarif", ".aquinas/run/h.sarif").code; };
+  assert.equal(result([{ ruleId: "style/x", level: "error", message: { text: "no" } }]), 1);
+  assert.match(r.aq("prudence", "decide").out, /^HOLD[^]*house-style: 1 failure/);
+  assert.equal(result([]), 0);
+  assert.match(r.aq("prudence", "decide").out, /^SHIP/);
+  r.write("src/b.js", "1;\n"); judgeAll(r);
+  assert.match(r.aq("prudence", "decide").out, /^HOLD[^]*house-style judged an older/);
+  assert.equal(r.aq("judge", "nobody", "--sarif", ".aquinas/run/h.sarif").code, 3);
+  assert.equal(r.aq("judge", "house-style").code, 3);
+});
+
+test("removing a judge from the config goes to a human", (t) => {
+  const r = repo(t, { config: { judges: [{ name: "house-style", use: "x" }] } });
+  r.aq("prudence", "start", "--spec", "spec.md"); good(r); r.write(".aquinas/config.json", {}); judgeAll(r);
+  assert.match(r.aq("prudence", "decide").out, /^ASK/);
+});
+
+test("stations report what is plugged in and leave the rest open", (t) => {
+  const r = repo(t, { config: { stations: { intake: "the linear skill, label ready" } } });
+  const x = r.aq("stations");
+  assert.match(x.out, /intake: the linear skill, label ready/); assert.match(x.out, /ship: \(not set/);
+});
+
 test("a crash exits 3, so it can never read as a verdict", (t) => {
   const r = repo(t);
   good(r); r.write(".aquinas/run/state.json", "{}"); r.write(".aquinas/run/ledger.jsonl", "not json\n");
@@ -243,7 +287,7 @@ test("patch parsing is not fooled by lines that look like headers", () => {
 });
 
 test("a mistyped config is refused, not ignored", () => {
-  for (const bad of ["{", "[]", '{"limit":{}}', '{"limits":{"lines":"400"}}', '{"limits":{"line":4}}', '{"protect":"x"}', '{"checks":[{"name":"x"}]}']) assert.throws(() => parseConfig(bad));
+  for (const bad of ["{", "[]", '{"limit":{}}', '{"limits":{"lines":"400"}}', '{"limits":{"line":4}}', '{"protect":"x"}', '{"checks":[{"name":"x"}]}', '{"stations":{"deploy":"x"}}', '{"stations":{"ship":""}}', '{"judges":[{"name":"justice","use":"x"}]}', '{"judges":[{"name":"../x","use":"x"}]}', '{"judges":[{"name":"a","use":"x"},{"name":"a","use":"y"}]}']) assert.throws(() => parseConfig(bad));
   assert.equal(parseConfig('{"limits":{"lines":10}}').limits.files, 20);
   assert.ok(matches("a/b/x.lock", ["**/*.lock"]) && matches("x.lock", ["**/*.lock"]) && !matches("a/b.js", ["*.js"]));
 });
@@ -252,7 +296,7 @@ test("no combination of findings turns a failure into a pass", () => {
   const f = (level?: Level): Result => ({ fingerprint: "x", findings: level ? [{ level, rule: "r" }] : [] });
   const levels: (Level | undefined)[] = [undefined, "warning", "error"];
   for (const a of levels) for (const b of levels) for (const rounds of [0, 3]) {
-    const { verdict } = weigh({ results: { temperance: f(a), justice: f(b), fortitude: f() }, skips: { temperance: "x", justice: "x" }, fingerprint: "x", specChanged: false, rounds, maxRounds: 3 });
+    const { verdict } = weigh({ judges: bench([]), results: { temperance: f(a), justice: f(b), fortitude: f() }, skips: { temperance: "x", justice: "x" }, fingerprint: "x", specChanged: false, rounds, maxRounds: 3 });
     assert.equal(verdict === "ship", !a && !b);
   }
 });

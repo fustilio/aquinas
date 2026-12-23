@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  CONFIG, DEFAULTS, errorText, fromSarif, git, insideRepo, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, toSarif, UsageError, VERSION, writeJson,
-  type Change, type Check, type Finding, type Judge, type Loose,
+  CONFIG, DEFAULTS, errorText, fromSarif, git, insideRepo, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, STATIONS, toSarif, UsageError, VERSION, writeJson,
+  type Change, type Check, type Finding, type Loose,
 } from "./lib.ts";
 import { isProtected, temperance } from "./temperance.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
-import { habits, JUDGES, loadResults, record, specChanged, weigh, type Decision, type State } from "./prudence.ts";
+import { bench, habits, loadResults, record, resultFile, specChanged, weigh, type Decision, type State } from "./prudence.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
 
@@ -23,16 +24,18 @@ const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
   aquinas justice --report <file>                check a judge's report and its evidence
   aquinas fortitude [--attack <file>] [--sarif <file>...]
                                                  weakened gates, your checks, reproduced breaks
-  aquinas ci [--base <ref>] [--out <file>] [--fail-on error|warning]
+  aquinas judge <name> --sarif <file>            record the result of a judge you added
+  aquinas stations                               the tools this repository plugs in
+  aquinas gate [--base <ref>] [--out <file>] [--fail-on error|warning]
+  aquinas gate --install                         run the gate before every git push
 
 Options: --base <ref>, --json
 Exit codes: 0 pass or ship, 1 hold, 2 ask a human, 3 could not run`;
 
 interface Options {
-  base?: string; spec?: string; report?: string; attack?: string; reason?: string; out?: string; "fail-on"?: string; sarif?: string[]; json?: boolean; help?: boolean;
+  base?: string; spec?: string; report?: string; attack?: string; reason?: string; out?: string; "fail-on"?: string; sarif?: string[]; json?: boolean; install?: boolean; help?: boolean;
 }
 type Command = (args: string[], opts: Options) => number;
-const isJudge = (s: string | undefined): s is Judge => (JUDGES as readonly (string | undefined)[]).includes(s);
 
 const say = (s = ""): void => { process.stdout.write(`${s}\n`); };
 const EXIT = { ship: 0, hold: 1, ask: 2 };
@@ -60,10 +63,32 @@ function context(opts: Options) {
   return { root, config, state, change };
 }
 
-function publish(root: string, tool: Judge, findings: Finding[], change: Change, opts: Options, extra: Loose = {}): void {
+function publish(root: string, tool: string, findings: Finding[], change: Change, opts: Options, extra: Loose = {}): void {
   const doc = toSarif(tool, findings, { fingerprint: change.fingerprint, ...extra });
-  writeJson(root, `${tool}.sarif`, doc);
+  writeJson(root, resultFile(tool), doc);
   if (opts.json) say(JSON.stringify(doc, null, 2));
+}
+
+/** Never overwrites a hook: teams often have one already, so they get the line to add instead. */
+function installGate(root: string): number {
+  const file = path.resolve(root, git(root, ["rev-parse", "--git-path", "hooks/pre-push"]).stdout.trim());
+  const script = fileURLToPath(import.meta.url).replace(/'/g, "'\\''");
+  const line = `node '${script}' gate`;
+  if (fs.existsSync(file)) {
+    if (fs.readFileSync(file, "utf8").includes(line)) { say("The gate is already installed."); return 0; }
+    throw new UsageError(`a pre-push hook already exists at ${file}. Add this line to it:\n  ${line} || exit 1`);
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `#!/bin/sh
+# Installed by aquinas. Delete this file to remove the gate.
+if [ ! -f '${script}' ]; then
+  echo "aquinas has moved. Run 'aquinas gate --install' again after deleting this hook: $0" >&2
+  exit 1
+fi
+${line}
+`, { mode: 0o755 });
+  say(`The gate now runs before every push from this clone: ${file}`);
+  return 0;
 }
 
 const commands: Record<string, Command> = {
@@ -138,6 +163,25 @@ const commands: Record<string, Command> = {
     return worst(findings) || (incomplete ? 1 : 0);
   },
 
+  judge([name], opts) {
+    const { root, config, change } = context(opts);
+    const known = config.judges.map((j) => j.name);
+    if (!name || !known.includes(name)) throw new UsageError(known.length ? `name one of your judges: ${known.join(", ")}` : `no judges are configured; add them under "judges" in ${CONFIG}`);
+    if (!opts.sarif?.length) throw new UsageError(`judge ${name} needs --sarif <file>; an empty result is a valid pass`);
+    const findings = opts.sarif.flatMap((file) => fromSarif(readText(root, file), file));
+    publish(root, name, findings, change, opts);
+    if (!opts.json) { say(`${name}: ${findings.length} finding(s)`); show(findings); }
+    return worst(findings);
+  },
+
+  stations(_, opts) {
+    const { stations, judges } = loadConfig(repoRoot());
+    if (opts.json) { say(JSON.stringify({ stations, judges }, null, 2)); return 0; }
+    for (const s of STATIONS) say(`${s}: ${stations[s] ?? "(not set: ask the user)"}`);
+    for (const j of judges) say(`judge ${j.name}: ${j.use}`);
+    return 0;
+  },
+
   prudence([sub, arg], opts) {
     if (sub === "start") {
       const root = repoRoot();
@@ -145,7 +189,7 @@ const commands: Record<string, Command> = {
       if (!opts.spec) throw new UsageError("prudence start needs --spec <file>");
       const { text, reqs } = readSpec(root, opts.spec);
       const base = resolveBase(root, opts.base ?? config.base);
-      for (const f of [...JUDGES.map((t) => `${t}.sarif`), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
+      for (const f of [...bench(config.judges).map(resultFile), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       const id = `${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}-${sha(`${process.pid}${process.hrtime.bigint()}`).slice(0, 4)}`;
       writeJson(root, "state.json", { id, active: true, spec: opts.spec, specHash: sha(text), base, skips: {}, holds: [] });
       say(`Run ${id} started: ${reqs.length} requirement(s), judged against ${base}.`);
@@ -164,7 +208,8 @@ const commands: Record<string, Command> = {
     if (!state) throw new UsageError("no run: begin with prudence start --spec <file>");
     if (sub === "end") { writeJson(root, "state.json", { ...state, active: false }); say(`Run ${state.id} ended.`); return 0; }
     if (sub === "skip") {
-      if (!isJudge(arg)) throw new UsageError(`skip one of: ${JUDGES.join(", ")}`);
+      const judges = bench(loadConfig(root).judges);
+      if (!arg || !judges.includes(arg)) throw new UsageError(`skip one of: ${judges.join(", ")}`);
       if (!opts.reason?.trim()) throw new UsageError("a skip needs --reason");
       const reason = opts.reason.trim();
       writeJson(root, "state.json", { ...state, skips: { ...state.skips, [arg]: reason } });
@@ -173,10 +218,11 @@ const commands: Record<string, Command> = {
     }
     if (sub !== "decide" && sub !== "status") throw new UsageError(`unknown prudence command: ${sub ?? "(none)"}`);
     const { config, change } = context(opts);
-    const results = loadResults(root);
+    const judges = bench(config.judges);
+    const results = loadResults(root, judges);
     const holds = [...state.holds];
-    const args = { results, skips: state.skips, fingerprint: change.fingerprint, specChanged: specChanged(root, state), maxRounds: config.limits.rounds };
-    const fresh = JUDGES.flatMap((t) => { const r = results[t]; return r?.fingerprint === change.fingerprint ? [r] : []; });
+    const args = { judges, results, skips: state.skips, fingerprint: change.fingerprint, specChanged: specChanged(root, state), maxRounds: config.limits.rounds };
+    const fresh = judges.flatMap((t) => { const r = results[t]; return r?.fingerprint === change.fingerprint ? [r] : []; });
     // Only a judged failure uses up a round. Forgetting to run a tool does not.
     const judgedFailure = fresh.some((r) => r.findings.some((f) => f.level === "error"));
     if (judgedFailure && !holds.includes(change.fingerprint)) holds.push(change.fingerprint);
@@ -191,26 +237,22 @@ const commands: Record<string, Command> = {
     return EXIT[verdict];
   },
 
-  ci(_, opts) {
+  gate(_, opts) {
+    if (opts.install) return installGate(repoRoot());
     const failOn = opts["fail-on"] ?? "error";
     if (!["error", "warning"].includes(failOn)) throw new UsageError("--fail-on must be error or warning");
     const root = repoRoot();
     const change = readChange(root, opts.base ?? loadConfig(root).base);
-    // Judge a pull request by the rules it started from, so it cannot loosen its own gate.
+    // Judge a branch by the rules it started from, so it cannot loosen its own gate.
     const old = git(root, ["show", `${change.from}:${CONFIG}`], { allowFail: true });
     const config = old.status === 0 ? parseConfig(old.stdout, `${CONFIG} on the base branch`) : loadConfig(root);
     const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...runChecks(root, config.checks)];
     if (opts.out) {
       fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });
-      fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(toSarif("ci", findings, { fingerprint: change.fingerprint }), null, 2)}\n`);
+      fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(toSarif("gate", findings, { fingerprint: change.fingerprint }), null, 2)}\n`);
     }
-    say(`aquinas ci: ${findings.length} finding(s) against ${change.base}`);
+    say(`aquinas gate: ${findings.length} finding(s) against ${change.base}`);
     show(findings);
-    if (process.env.GITHUB_ACTIONS) {
-      const esc = (s: string) => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-      const prop = (s: string) => esc(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
-      for (const f of findings) say(`::${f.level === "error" ? "error" : "warning"} ${f.file ? `file=${prop(f.file)},line=${f.line},` : ""}title=${prop(f.rule)}::${esc(f.message)}`);
-    }
     return findings.some((f) => f.level === "error" || (failOn === "warning" && f.level === "warning")) ? 1 : 0;
   },
 };
@@ -262,7 +304,7 @@ function main(): number {
       args: rest, allowPositionals: true,
       options: {
         base: { type: "string" }, spec: { type: "string" }, report: { type: "string" }, attack: { type: "string" }, reason: { type: "string" },
-        out: { type: "string" }, "fail-on": { type: "string" }, sarif: { type: "string", multiple: true }, json: { type: "boolean" }, help: { type: "boolean", short: "h" },
+        out: { type: "string" }, "fail-on": { type: "string" }, sarif: { type: "string", multiple: true }, json: { type: "boolean" }, install: { type: "boolean" }, help: { type: "boolean", short: "h" },
       },
   });
   let parsed: ReturnType<typeof parse>;
