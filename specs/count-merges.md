@@ -22,4 +22,5 @@ These fixes went into PR #3 without being judged, so they are requirements here 
 - A squash merge that drops the commit messages, or a commit made with hooks turned off, loses the label. Such a merge shows as not seen.
 - The judged change counts as reviewed if it lands unchanged on a base that has moved on. Conflict resolutions inside the merge commit itself are not checked.
 - Without the `commit-msg` hook, the gate treats whatever is checked out as the run's work, as it did before.
+- After a rebase or fast-forward, an unlabelled commit that landed with a run's work is not noticed, and neighbouring runs are judged separately.
 - A merge is noticed from local Git refs, so it depends on the last `git fetch`.
