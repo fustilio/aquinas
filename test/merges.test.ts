@@ -9,85 +9,147 @@ import { good, judgeAll, repo, tally, type Repo } from "./repo.ts";
 const commit = (r: Repo, m: string, ...a: string[]) => { r.git("add", "-A"); r.git("commit", "-qm", m, ...a); };
 const publish = (r: Repo, ref = "main") => r.git("update-ref", "refs/remotes/origin/main", ref);
 const merges = (r: Repo) => { const c = tally(r); return [c.merges, c.unreviewedMerges]; };
+const other = (r: Repo, f = "else.txt", text = "something else\n") => { r.git("checkout", "-q", "-B", "other", "main"); r.write(f, text); commit(r, "other"); };
+const start = (r: Repo) => assert.equal(r.aq("prudence", "start", "--spec", "spec.md").code, 0);
 /** SHIP, with nothing committed yet and no aquinas command afterwards. */
-function judged(t: Parameters<typeof repo>[0]) {
-  const r = repo(t); publish(r);
-  r.aq("prudence", "start", "--spec", "spec.md"); good(r); judgeAll(r);
+function judged(t: Parameters<typeof repo>[0], branch = "work") {
+  const r = repo(t); publish(r); r.label(); r.git("checkout", "-q", branch);
+  start(r); good(r); judgeAll(r);
   assert.match(r.aq("prudence", "decide").out, /^SHIP/);
   return r;
 }
-function merge(r: Repo, how: string) {
-  r.git("checkout", "-q", "main"); if (how !== "ff") { r.write("theirs.txt", "1\n"); commit(r, "someone else"); }
-  if (how === "squash") { r.git("merge", "-q", "--squash", "work"); r.git("commit", "-qm", "squashed"); }
-  else r.git("merge", "-q", "--no-edit", how === "ff" ? "--ff-only" : "--no-ff", "work");
-  publish(r); r.git("branch", "-qD", "work");
+const HOWS = ["merge", "squash", "rebase", "ff"];
+function merge(r: Repo, how: string, branch = "work") {
+  r.git("checkout", "-q", "main"); if (how !== "ff") r.git("reset", "-q", "--hard", theirs(r, "theirs.txt"));
+  // As GitHub does it: the messages of the branch go into the squashed commit.
+  if (how === "squash") { const log = r.git("log", "--format=* %B", `main..${branch}`); r.git("merge", "-q", "--squash", branch); r.git("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", `Squashed (#1)\n\n${log}\nCo-authored-by: a <a@a>`); }
+  else if (how === "rebase") r.git("cherry-pick", `main..${branch}`);
+  else r.git("merge", "-q", "--no-edit", how === "ff" ? "--ff-only" : "--no-ff", branch);
+  publish(r); r.git("branch", "-qD", branch);
+}
+/** A commit that arrived from elsewhere, so no hook here ever saw it. */
+function theirs(r: Repo, f: string, text = "theirs\n") {
+  const was = r.git("branch", "--show-current").trim();
+  r.git("checkout", "-q", "main"); r.write(f, text); r.git("add", "-A");
+  const c = r.git("commit-tree", r.git("write-tree").trim(), "-p", "main", "-m", "theirs").trim();
+  r.git("reset", "-q", "--hard", "main"); r.git("checkout", "-q", was); return c;
 }
 
-for (const how of ["merge", "squash", "ff"]) {
-  test(`judged work and a late fix in one commit count as an unreviewed merge (${how})`, (t) => {
-    const r = judged(t); r.write("src/a.js", "export const greet = (name) => `Hi, ${name}`;\n"); commit(r, "all in one"); merge(r, how);
-    assert.match(r.aq("prudence", "end").out, /merged with 1 commit/);
-    assert.deepEqual(merges(r), [1, 1]);
-  });
-  test(`exactly the judged work counts as a reviewed merge, once (${how})`, (t) => {
-    const r = judged(t); commit(r, "judged"); merge(r, how);
-    r.aq("prudence", "counts"); r.aq("prudence", "end");
-    r.write("src/a.js", "export const greet = () => 1;\n"); commit(r, "later work"); publish(r);
-    r.aq("prudence", "counts"); r.aq("prudence", "start", "--spec", "spec.md"); r.write("src/more.js", "1\n"); r.aq("prudence", "review");
-    assert.deepEqual(merges(r), [1, 0]);
-  });
-}
-
-test("other people's commits and unrelated branches are not this run's merge", (t) => {
-  const r = judged(t); commit(r, "judged");
-  r.git("checkout", "-q", "-b", "other", "main"); r.write("else.txt", "1\n"); commit(r, "unrelated"); publish(r, "other");
-  r.aq("prudence", "end");
-  assert.deepEqual(merges(r), [0, 0]);
+test("commits made during a run are labelled, and no others", (t) => {
+  const r = repo(t); r.label();
+  const message = () => r.git("log", "-1", "--format=%B").trim();
+  r.write("a.txt", "1\n"); commit(r, "before"); assert.equal(message(), "before");
+  start(r); const id = JSON.parse(fs.readFileSync(path.join(r.dir, ".aquinas/run/state.json"), "utf8")).id;
+  r.write("a.txt", "2\n"); commit(r, "during"); assert.equal(message(), `during\n\nAquinas-Run: ${id}`);
+  commit(r, "body\n\n---\nmore\n\nSigned-off-by: t <t@t>", "--amend", "--allow-empty"); assert.match(message(), new RegExp(`more\n\nSigned-off-by: t <t@t>\nAquinas-Run: ${id}$`));
+  r.git("commit", "-q", "--amend", "--no-edit"); assert.equal(message().split("Aquinas-Run").length, 2);
+  r.git("merge", "-q", "--no-ff", "--no-edit", theirs(r, "b.txt")); assert.doesNotMatch(message(), /Aquinas-Run/);
+  r.write(".aquinas/run/state.json", "damaged"); r.write("a.txt", "3\n"); commit(r, "still commits"); assert.equal(message(), "still commits");
+  fs.rmSync(path.join(r.dir, ".aquinas/run"), { recursive: true }); r.write("a.txt", "4\n"); commit(r, "after"); assert.equal(message(), "after");
+  start(r); r.write("a.txt", "5\n"); r.git("add", "-A");
+  for (const extra of [[], ["-v"]]) {
+    const x = spawnSync("git", ["commit", ...extra], { cwd: r.dir, encoding: "utf8", env: { ...process.env, GIT_EDITOR: "sed -i '/^[^#]/d;1{/^$/d}'" } });
+    assert.notEqual(x.status, 0, "an emptied message still aborts"); assert.equal(message(), "after");
+  }
+  const own = repo(t); own.write(".git/hooks/commit-msg", "#!/bin/sh\nexit 0\n");
+  const x = own.aq("gate", "--install"); assert.equal(x.code, 3); assert.match(x.out, /commit-msg hook already exists[^]*label "\$1" \|\| true/);
+  assert.ok(fs.existsSync(path.join(own.dir, ".git/hooks/pre-push")));
 });
 
-test("a fix amended into the judged commit is refused from any branch, and unrelated branches pass", (t) => {
+for (const how of HOWS) {
+  test(`exactly the judged work counts as one reviewed merge (${how})`, (t) => {
+    const r = judged(t); commit(r, "judged"); merge(r, how);
+    r.aq("prudence", "counts"); r.aq("prudence", "end");
+    other(r); r.git("checkout", "-q", "main"); r.git("merge", "-q", "--no-ff", "--no-edit", "other"); publish(r);
+    start(r); r.write("src/more.js", "1\n"); r.aq("prudence", "review");
+    assert.deepEqual(merges(r), [1, 0]);
+    const late = judged(t); commit(late, "judged"); late.aq("prudence", "end"); start(late); late.aq("prudence", "status"); merge(late, how);
+    assert.deepEqual(merges(late), [1, 0], "ended, and another run begun, before the merge");
+  });
+  test(`anything beyond the judged work makes the merge unreviewed (${how})`, (t) => {
+    const all = judged(t); all.write("src/a.js", "rewritten\n"); commit(all, "all in one"); merge(all, how);
+    assert.match(all.aq("prudence", "end").out, /merged with something/); assert.deepEqual(merges(all), [1, 1], "one commit");
+    const after = judged(t); commit(after, "judged"); after.write("src/late.js", "1\n"); commit(after, "late"); merge(after, how);
+    assert.deepEqual(merges(after), [1, 1], "separate commit");
+    const moved = judged(t, "main"); moved.git("checkout", "-q", "-b", "new"); moved.write("src/a.js", "rewritten\n"); commit(moved, "x"); moved.git("branch", "-m", "newer"); merge(moved, how, "newer");
+    assert.deepEqual(merges(moved), [1, 1], "branch made and renamed after the verdict");
+  });
+}
+
+test("content, file names and branch names say nothing about whose work it is", (t) => {
+  const r = judged(t); commit(r, "judged"); r.aq("prudence", "end");
+  other(r, "src/a.js", "export const greet = (name) => `Hello, ${name}`;\nlater();\n"); r.git("checkout", "-q", "main"); r.git("merge", "-q", "--no-ff", "--no-edit", "other");
+  r.git("merge", "-q", "--no-ff", "--no-edit", theirs(r, "src/b.js")); publish(r);
+  assert.deepEqual(merges(r), [0, 0]); assert.equal(tally(r).runsWithNoMergeSeen, 1);
+});
+
+test("work already on the branch when it was judged needs no label", (t) => {
+  for (const how of ["merge", "ff"]) {
+    const r = repo(t); publish(r); good(r); commit(r, "made before the run");
+    start(r); judgeAll(r); assert.match(r.aq("prudence", "decide").out, /^SHIP/); merge(r, how);
+    assert.deepEqual(merges(r), [1, 0], how);
+  }
+  const r = repo(t); publish(r); r.label(); good(r); commit(r, "before"); start(r); r.write("src/more.js", "1\n"); judgeAll(r); r.aq("prudence", "decide"); commit(r, "during"); merge(r, "rebase");
+  assert.deepEqual(merges(r), [1, 0], "half labelled, then rebased");
+});
+
+test("an unlabelled commit added to the pull request elsewhere makes the merge unreviewed", (t) => {
+  const r = judged(t); commit(r, "judged"); r.write("src/web.js", "1\n"); r.git("add", "-A"); r.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "edited on the web"); merge(r, "merge");
+  assert.deepEqual(merges(r), [1, 1]);
+});
+
+test("the gate follows labels, whatever is checked out", (t) => {
   const r = judged(t);
   const remote = fs.mkdtempSync(path.join(os.tmpdir(), "aq-remote-")); t.after(() => fs.rmSync(remote, { recursive: true, force: true }));
   r.git("init", "-q", "--bare", remote); r.git("remote", "add", "origin", remote); assert.equal(r.aq("gate", "--install").code, 0);
-  commit(r, "judged"); r.write("src/a.js", "late\n"); commit(r, "judged", "--amend");
-  r.git("checkout", "-q", "-b", "other", "main"); r.write("else.txt", "1\n"); commit(r, "unrelated"); r.git("checkout", "-q", "main");
-  const push = (b: string) => spawnSync("git", ["push", "-q", "origin", b], { cwd: r.dir, encoding: "utf8" });
-  const x = push("work"); assert.notEqual(x.status, 0); assert.match(x.stdout + x.stderr, /unjudged-commits/);
-  const y = push("other"); assert.equal(y.status, 0, y.stdout + y.stderr);
+  const push = (b: string) => { const x = spawnSync("git", ["push", "-q", "-f", "origin", b], { cwd: r.dir, encoding: "utf8" }); return x.status === 0 ? "" : x.stdout + x.stderr; };
+  commit(r, "judged"); r.git("checkout", "-q", "main"); assert.equal(push("work"), "");
+  r.git("checkout", "-q", "work"); r.write("src/a.js", "rewritten\n"); commit(r, "judged", "--amend"); r.git("branch", "-m", "renamed");
+  r.git("branch", "other", theirs(r, "src/a.js", "return null;\n"));
+  // A copy of the base that only this clone has does not make the work published.
+  r.git("push", "-q", "--no-verify", "origin", "main"); r.git("fetch", "-q"); r.git("branch", "keep", "main");
+  r.git("checkout", "-q", "main"); r.git("merge", "-q", "--ff-only", "renamed"); assert.match(push("main"), /unjudged-commits/); r.git("reset", "-q", "--hard", "keep");
+  for (const at of ["renamed", "main", "other"]) { r.git("checkout", "-q", at); assert.match(push("renamed"), /unjudged-commits/, at); assert.equal(push("other"), "", at); }
 });
 
-/** A commit that arrived from elsewhere, so Git's log of this checkout does not show it being made here. */
-function theirs(r: Repo, f: string) {
-  r.git("checkout", "-q", "main"); r.write(f, "theirs\n"); r.git("add", "-A");
-  const c = r.git("commit-tree", r.git("write-tree").trim(), "-p", "main", "-m", "theirs").trim();
-  r.git("reset", "-q", "--hard", "main"); return c;
-}
-function unrelated(r: Repo, f = "else.txt") {
-  r.git("checkout", "-q", "-B", "other", "main"); r.write(f, "something quite different\n"); commit(r, "unrelated");
-  r.git("checkout", "-q", "main"); r.git("merge", "-q", "--no-ff", "--no-edit", "other"); publish(r);
-}
-
-test("only work that carries the judged change is this run's merge, even in the same files", (t) => {
-  const same = judged(t); commit(same, "judged"); unrelated(same, "src/a.js"); assert.deepEqual(merges(same), [0, 0], "same file");
-  const later = judged(t); commit(later, "judged"); const c = theirs(later, "src/a.js"); later.git("reset", "-q", "--hard", c); publish(later);
-  unrelated(later); assert.deepEqual(merges(later), [0, 0], "cut from someone else's change");
-  const colleague = judged(t); commit(colleague, "judged"); const d = theirs(colleague, "src/a.js"); colleague.git("merge", "-q", "--no-ff", "--no-edit", d); publish(colleague);
-  assert.deepEqual(merges(colleague), [0, 0], "colleague's branch merged here");
-  const early = repo(t); publish(early); early.aq("prudence", "start", "--spec", "spec.md"); unrelated(early); assert.deepEqual(merges(early), [0, 0], "before any verdict");
+test("cherry-picks, reverts and subjects starting with # are labelled too", (t) => {
+  const r = repo(t); r.label(); other(r, "p.txt"); start(r);
+  const labels = () => r.git("log", "-1", "--format=%B").split("Aquinas-Run: ").length - 1;
+  r.git("checkout", "-q", "work"); r.git("cherry-pick", "other"); assert.equal(labels(), 1, "cherry-pick");
+  r.git("revert", "--no-edit", "HEAD"); assert.equal(labels(), 1, "revert");
+  r.write("a.txt", "1\n"); commit(r, "#12 fix it"); assert.equal(labels(), 1, "subject");
 });
 
-for (const how of ["merge", "squash", "ff"]) {
-  test(`unrelated work merged after the judged work is not a second merge (${how})`, (t) => {
-    for (const counted of [false, true]) {
-      const r = judged(t); commit(r, "judged"); merge(r, how); if (counted) assert.deepEqual(merges(r), [1, 0]);
-      unrelated(r); r.aq("prudence", "status"); assert.deepEqual(merges(r), [1, 0], `counted first: ${counted}`);
-    }
-  });
-}
+test("only an exact replay of the judged change counts as reviewed", (t) => {
+  const f = (top: boolean) => `export function remove(user) {\n${top ? "  if (!user.admin) return;\n" : ""}  erase(user);\n}\nexport function read(user) {\n${top ? "" : "  if (!user.admin) return;\n"}  show(user);\n}\n`;
+  const late = (first: string | Buffer, then: string | Buffer) => {
+    const r = repo(t); publish(r); r.label(); r.git("checkout", "-q", "work"); start(r); good(r);
+    const put = (x: string | Buffer) => fs.writeFileSync(path.join(r.dir, "src/g.js"), x);
+    put(first); judgeAll(r); r.aq("prudence", "decide"); commit(r, "judged"); put(then); commit(r, "late"); merge(r, "squash");
+    return merges(r);
+  };
+  assert.deepEqual(late(f(true), f(false)), [1, 1], "moved line");
+  assert.deepEqual(late(Buffer.from([0x61, 0xe9, 10]), Buffer.from([0x61, 0xe8, 10])), [1, 1], "not UTF-8");
+});
 
-test("a separate late commit still counts when its branch is gone", (t) => {
-  for (const how of ["merge", "squash", "ff"]) {
-    const r = judged(t); commit(r, "judged"); r.write("src/late.js", "1\n"); commit(r, "late"); merge(r, how);
-    assert.deepEqual(merges(r), [1, 1], how);
+test("each run counts once, on its own verdicts", (t) => {
+  for (const between of [true, false]) {
+    const r = judged(t); commit(r, "one"); r.aq("prudence", "end");
+    r.git("checkout", "-q", "-b", "two", "main"); start(r); r.write("src/two.js", "export const two = 2;\n");
+    judgeAll(r, { requirements: ["R1", "R2"].map((id) => ({ id, status: "met", evidence: [{ file: "src/two.js", quote: "export const two = 2;" }] })) });
+    assert.match(r.aq("prudence", "decide").out, /^SHIP/); commit(r, "two"); r.aq("prudence", "end");
+    merge(r, "squash"); if (between) assert.deepEqual(merges(r), [1, 0]);
+    merge(r, "squash", "two"); assert.deepEqual(merges(r), [2, 0]);
   }
+  const again = judged(t); commit(again, "one"); again.git("checkout", "-q", "main"); again.git("merge", "-q", "--no-ff", "--no-edit", "work"); publish(again);
+  again.git("checkout", "-q", "work"); again.write("src/more.js", "1\n"); judgeAll(again); again.aq("prudence", "decide"); assert.deepEqual(merges(again), [1, 0], "a follow-up was judged");
+});
+
+test("late work is found through an octopus merge, an updated branch and an integration branch", (t) => {
+  const late = (r: Repo) => { r.write("src/late.js", "1\n"); commit(r, "late"); };
+  const o = judged(t); commit(o, "judged"); late(o); o.git("branch", "side", theirs(o, "s.txt"));
+  o.git("checkout", "-q", "main"); o.git("reset", "-q", "--hard", theirs(o, "m.txt")); o.git("merge", "-q", "--no-edit", "side", "work"); publish(o); assert.deepEqual(merges(o), [1, 1], "octopus");
+  const u = judged(t); commit(u, "judged"); u.git("merge", "-q", "--no-edit", theirs(u, "m.txt")); late(u); merge(u, "ff"); assert.deepEqual(merges(u), [1, 1], "updated, then fast-forwarded");
+  const d = judged(t); commit(d, "judged"); d.git("checkout", "-q", "-b", "hot", "main"); late(d); d.git("checkout", "-q", "-b", "develop", "main");
+  for (const b of ["hot", "work"]) d.git("merge", "-q", "--no-ff", "--no-edit", b); merge(d, "merge", "develop"); assert.deepEqual(merges(d), [1, 1], "integration branch");
 });

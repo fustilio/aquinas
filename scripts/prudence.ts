@@ -1,18 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fromSarif, git, readJson, RUN_DIR, sha, writeJson, type CustomJudge, type Finding, type Judge, type SarifLog } from "./lib.ts";
-import type { Review } from "./review.ts";
+import type { Judged, Review, Tracked } from "./review.ts";
 
 export type Verdict = "ship" | "hold" | "ask";
 export interface Result { fingerprint?: string; incomplete?: string; findings: Pick<Finding, "level" | "rule">[] }
 export type Results = Partial<Record<string, Result>>;
 export type Skips = Partial<Record<string, string>>;
-export interface State { id: string; active: boolean; spec: string; specHash: string; base: string; skips: Skips; holds: string[]; ended?: boolean; from?: string; review?: Review; tip?: string; branch?: string; settled?: Settled; old?: string; logFrom?: number; logTo?: number }
+export interface State { id: string; active: boolean; spec: string; specHash: string; base: string; skips: Skips; holds: string[]; ended?: boolean; from?: string; review?: Review; settled?: Settled; labels?: string[]; commits?: string[]; judged?: Judged[]; past?: Tracked[] }
 /** The last verdict that every judge contributed to. Deciding again without judging does not replace it. */
 export interface Settled { verdict: Verdict; fingerprint: string; tree: string; head: string; partial?: boolean; void?: boolean }
 export interface Decision { run: string; at: string; verdict: Verdict; fingerprint: string; reasons: string[]; rules: string[] }
 /** Something a guard caught. "key" names the incident, so seeing it twice does not count it twice. */
-export interface Incident { run: string; event: "review" | "interference" | "spec-edited" | "spec-restored" | "spec-accepted" | "merged"; key: string; at?: string; judge?: string; where?: "checkout" | "copy"; reason?: string; unreviewed?: number }
+export interface Incident { run: string; event: "review" | "interference" | "spec-edited" | "spec-restored" | "spec-accepted" | "merged" | "ended"; key: string; at?: string; judge?: string; where?: "checkout" | "copy"; reason?: string; unreviewed?: number }
 interface Scales { judges: readonly string[]; results: Results; skips: Skips; fingerprint: string; specChanged: boolean; rounds: number; maxRounds: number }
 
 export const JUDGES: readonly Judge[] = ["temperance", "justice", "fortitude"];

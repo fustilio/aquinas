@@ -93,9 +93,9 @@ test("a run survives a deleted base, a deleted run folder and a leftover report"
 test("a merge is noticed even if nothing ran between the late commit and the merge", (t) => {
   const r = shipped(t); late(r);
   r.git("update-ref", "refs/remotes/origin/main", "work");
-  assert.match(r.aq("prudence", "end").out, /merged with 1 commit/);
+  assert.match(r.aq("prudence", "end").out, /1 run\(s\) merged with something/);
   const s = shipped(t); late(s); s.aq("prudence", "decide");
-  s.git("checkout", "-q", "main"); s.git("merge", "-q", "--no-ff", "--no-edit", "work"); s.write("theirs.txt", "1\n"); s.git("add", "-A"); s.git("commit", "-qm", "theirs");
+  s.git("checkout", "-q", "main"); s.git("merge", "-q", "--no-ff", "--no-edit", "work"); s.write("theirs.txt", "1\n"); s.git("add", "-A"); s.git("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "theirs");
   s.git("update-ref", "refs/remotes/origin/main", "main"); s.git("branch", "-qf", "work", "main");
   s.aq("prudence", "end");
   assert.deepEqual([tally(s).merges, tally(s).unreviewedMerges], [1, 1]);

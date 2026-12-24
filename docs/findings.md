@@ -37,6 +37,7 @@ The gate rules match text patterns in JavaScript, TypeScript, Python, Go, Rust, 
 | Judge interference, in the checkout | The author's files had changed by the time a judge reported. The judge was working on its own copy, so it was not affected. |
 | Judge interference, in a judge's copy | Files in the copy no longer matched the change. The result was refused. |
 | Spec edits after review started | The spec was seen with new content after the first review of a run. |
-| Merges with unreviewed commits | The work reached the base with files that the last verdict did not cover. |
+| Runs merged with unreviewed work | A run's work reached the base together with something that no verdict covered. Each run counts once. |
+| Finished runs with no merge seen | The work was not merged, or it was merged without its `Aquinas-Run` label. Aquinas cannot tell which. |
 
-A merge is noticed from local Git refs at `start`, `end` or `counts`, so run `git fetch` first. A squash or rebase that needed conflicts resolved may be missed. The ledger is not committed, so it is lost with a temporary machine; save `aquinas prudence counts --json` if you need it.
+A merge is noticed from local Git refs at `start`, `end` or `counts`, so run `git fetch` first. A run's commits are recognised by the label that `aquinas gate --install` adds. Work counts as reviewed when the files that landed are exactly the judged ones, or exactly what Git gets by replaying the judged change on a newer base (this needs Git 2.38). So a squash or rebase that needed conflicts resolved counts as unreviewed; conflicts resolved inside a merge commit are not checked. The ledger is not committed, so it is lost with a temporary machine; save `aquinas prudence counts --json` if you need it.

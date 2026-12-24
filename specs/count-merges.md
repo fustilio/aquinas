@@ -1,21 +1,25 @@
-# Count merges that go in as one commit
+# Label a run's commits, and count merges by label
 
-PR #3 put the judged work and later fixes into one commit and merged it before any Aquinas command ran. `prudence counts` showed no merge at all.
+PR #3 put the judged work and later fixes into one commit and merged it before any Aquinas command ran. `prudence counts` showed no merge at all. Guessing from Git history which commits belong to a run failed two reviews, so commits are labelled instead.
 
-- R1: When the judged work and a later fix are committed together and merged before any Aquinas command runs, `prudence end` and `prudence counts` count one merge with unreviewed commits. This holds for merge commits, squash merges and fast-forwards.
-- R2: When exactly the judged work is merged, it counts as one merge with no unreviewed commits, and it is never counted again by later commands or runs.
-- R3: Commits made by other people, and unrelated work on another branch, are not counted as this run's merge.
-- R4: The pre-push gate refuses a late fix that was amended into the judged commit, even when it is pushed while another branch is checked out. It still lets unrelated branches through.
+- R1: `aquinas gate --install` also installs a `commit-msg` hook. While a run is open in a checkout, the hook adds one line, `Aquinas-Run: <run id>`, to the message of each commit made there, amends included. It leaves merge commits and commits made outside a run alone, never blocks a commit, and never overwrites a hook that the team already has.
+- R2: A commit belongs to a run only if it carries the run's label, or was already on the branch when the run was reviewed or decided. File names, content, branch names and timing play no part in that.
+- R3: When exactly the judged change is merged, it counts as one merge with no unreviewed commits, once, whatever later commands or runs do. This also holds if the run was ended and another begun before the merge.
+- R4: When a run's work is merged with anything else in it, it counts as one merge with unreviewed commits. This holds for merge commits, squash merges, rebases and fast-forwards, with no Aquinas command in between, with judged lines rewritten, and with the branch made, renamed or deleted after the verdict.
+- R5: `prudence counts` also shows how many finished runs had no merge seen, so a missing label shows up as unknown and not as zero.
+- R6: The pre-push gate refuses a pushed branch that holds this run's commits if its files are not the ones judged, whichever branch is checked out and even if the fix was amended. It lets branches with none of the run's commits through.
 
-These five fixes went into PR #3 without being judged, so they are requirements here too:
+These fixes went into PR #3 without being judged, so they are requirements here too:
 
-- R5: If another pre-push hook has already read the list of pushed refs, the gate judges `HEAD` instead of passing.
-- R6: `justice` refuses evidence quoted from a file that is not in the pinned change, even if a judge added that file to its copy's index.
-- R7: After a squash or rebase merge, a new run on the same branch does not count that merge again.
-- R8: A judge's copy that has lost its `.git`, or was deleted, is refused and counted as judge interference.
-- R9: In Claude Code, editing a locked spec that is kept outside the repository asks the user for permission.
+- R7: If another pre-push hook has already read the list of pushed refs, the gate judges `HEAD` instead of passing.
+- R8: `justice` refuses evidence quoted from a file that is not in the pinned change, even if a judge added that file to its copy's index.
+- R9: A judge's copy that has lost its `.git`, or was deleted, even by a command that was being rerun, is refused and counted as judge interference.
+- R10: In Claude Code, editing a locked spec that is kept outside the repository asks the user for permission.
 
 ## Assumptions
 
-- Commits are recognised from Git's reflog, so work committed in another clone or worktree is found only through its branch.
-- The other two gaps listed in the README stay open: working directly on a local base branch with no remote, and an unrelated run in between.
+- Everything committed in a checkout while a run is open is that run's work, by definition, and is labelled. For unrelated work, end the run or use another worktree.
+- A squash merge that drops the commit messages, or a commit made with `--no-verify`, loses the label. Such a merge shows as not seen.
+- The judged change counts as reviewed if it lands unchanged on a base that has moved on. Conflict resolutions inside the merge commit itself are not checked.
+- Without the `commit-msg` hook, the gate treats whatever is checked out as the run's work, as it did before.
+- A merge is noticed from local Git refs, so it depends on the last `git fetch`.
