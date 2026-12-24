@@ -11,7 +11,7 @@ import { isProtected, temperance } from "./temperance.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
 import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
-import { alreadyIn, CHECKS, closeTrees, counts, isOurs, judgeTree, landing, lockedSpec, noteLanding, openReview, remember, restoreTree, treePath } from "./review.ts";
+import { alreadyIn, CHECKS, closeTrees, counts, isOurs, judgeTree, landing, lockedSpec, logLength, noteLanding, openReview, remember, restoreTree, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
 
@@ -75,9 +75,9 @@ function bar(judge: string, opts: Options) {
   noticeSpecEdit(root, state);
   const at = judgeTree(root, state, judge, readChange(root, state.base).fingerprint);
   if (!state.review) throw new UsageError('no review is open: run "prudence review" first');
-  const { base, from, tree, pin, checks } = state.review;
+  const { base, from, tree, checks } = state.review;
   // The checks were fixed when the review opened, so editing the config meanwhile cannot drop one.
-  return { root, config: { ...config, checks }, state, change: compare(root, base, from, tree), at, restore: () => restoreTree(at, pin) };
+  return { root, config: { ...config, checks }, state, change: compare(root, base, from, tree), at, restore: () => restoreTree(root, state, judge) };
 }
 
 const isOver = (s: State): boolean => s.ended ?? !s.active;
@@ -136,25 +136,29 @@ function sayLanding(l: ReturnType<typeof landing>): void {
 }
 
 /** Git hands a pre-push hook one line for each ref: local name, local commit, remote name, remote commit. */
-function pushedCommits(root: string): string[] {
+interface Pushed { commit: string; branch?: string }
+function pushedCommits(root: string): Pushed[] {
   const lines = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
   // Another hook, such as the one from git-lfs, may have read the list first. Then judge what is checked out.
-  if (!lines.length) return ["HEAD"];
-  return lines.flatMap((l) => l.split(" ")[1] ?? []).filter((c) => /[1-9a-f]/.test(c)).map((c) => git(root, ["rev-parse", `${c}^{commit}`]).stdout.trim());
+  if (!lines.length) return [{ commit: "HEAD" }];
+  return lines.map((l) => l.split(" ")).filter(([, c = ""]) => /[1-9a-f]/.test(c)).map(([ref = "", c]) => ({ commit: git(root, ["rev-parse", `${c}^{commit}`]).stdout.trim(), branch: ref.replace(/^refs\/heads\//, "") }));
 }
 const merged = (root: string, commit: string, base: string): boolean => {
   try { return isAncestor(root, commit, resolveBase(root, base)); } catch { return false; }
 };
 
 /** A settled verdict covers only what was judged, so later commits need a new one before they leave this machine. */
-function unjudged(root: string, commits: string[]): Finding[] {
+function unjudged(root: string, refs: Pushed[]): Finding[] {
   const saved = openRun(root);
   if (!saved) return [];
   const state = remember(root, saved);
   const { settled } = state;
   if (!settled) return [];
   const head = git(root, ["rev-parse", "HEAD"]).stdout.trim();
-  const pending = commits.filter((c) => (c === "HEAD" || c === head || isOurs(root, state, c)) && !merged(root, c, state.base));
+  const here = git(root, ["branch", "--show-current"]).stdout.trim();
+  // On the run's branch, or before one is known, even a commit that touches nothing judged is part of the run.
+  const ours = ({ commit: c, branch }: Pushed) => c === "HEAD" || (c === head && (!state.branch || state.branch === here)) || isOurs(root, state, c, branch);
+  const pending = refs.filter((p) => ours(p) && !merged(root, p.commit, state.base)).map((p) => p.commit);
   if (!pending.length) return [];
   if (!settled.void && pending.every((c) => treeOf(root, c) === settled.tree)) return settled.verdict === "hold" ? [finding("prudence/held", "warning", "The last verdict on these commits was HOLD.")] : [];
   return [finding("prudence/unjudged-commits", settled.verdict === "hold" ? "warning" : "error", `The commits here are not what the last verdict (${settled.verdict.toUpperCase()}) covered, so it does not stand for them. Run prudence review and judge again, or prudence end if this is other work.`)];
@@ -222,7 +226,7 @@ const commands: Record<string, Command> = {
     const room = state ? judgeTree(root, state, CHECKS, change.fingerprint) : at;
     findings.push(...runChecks(room, config.checks));
     const altered = snapshot(room) !== change.tree;
-    if (state?.review) restoreTree(room, state.review.pin);
+    if (state) restoreTree(root, state, CHECKS);
     if (altered) {
       throw new UsageError("running the checks changed files in the repository, so no verdict would hold. Ignore their output in .gitignore, or stop them writing it");
     }
@@ -281,7 +285,7 @@ const commands: Record<string, Command> = {
       closeTrees(root);
       for (const f of [...bench(config.judges).map(resultFile), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       const id = `${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}-${sha(`${process.pid}${process.hrtime.bigint()}`).slice(0, 4)}`;
-      writeJson(root, "state.json", { id, active: true, spec, specHash: sha(text), base, from, skips: {}, holds: [], ended: false, settled, old: alreadyIn(root, base) });
+      writeJson(root, "state.json", { id, active: true, spec, specHash: sha(text), base, from, skips: {}, holds: [], ended: false, settled, old: alreadyIn(root, base), logFrom: logLength(root) });
       say(`Run ${id} started: ${reqs.length} requirement(s), judged against ${base}.`);
       say(`Limits: ${config.limits.files} files, ${config.limits.lines} lines, ${config.limits.rounds} failed rounds.`);
       return 0;
@@ -312,7 +316,7 @@ const commands: Record<string, Command> = {
       sayLanding(landed);
       if (!landed && state.settled && movedSince(root, state.settled)) say("Warning: this run ends with commits that no verdict covered.");
       closeTrees(root);
-      writeJson(root, "state.json", { ...state, active: false, ended: true });
+      writeJson(root, "state.json", { ...state, active: false, ended: true, logTo: state.logTo ?? logLength(root) });
       say(`Run ${state.id} ended.`);
       return 0;
     }
@@ -384,7 +388,7 @@ const commands: Record<string, Command> = {
       const renew = done && !strayed && !(partial && settled && !settled.partial);
       const next: Settled | undefined = renew ? { verdict, fingerprint: change.fingerprint, tree: change.tree, head: git(root, ["rev-parse", "HEAD"]).stdout.trim(), partial } : settled;
       if (done) closeTrees(root);
-      writeJson(root, "state.json", { ...state, holds, settled: next, active: verdict === "hold", review: state.review && { ...state.review, open: state.review.open && !done } });
+      writeJson(root, "state.json", { ...state, holds, settled: next, branch: state.branch ?? (git(root, ["branch", "--show-current"]).stdout.trim() || undefined), active: verdict === "hold", review: state.review && { ...state.review, open: state.review.open && !done } });
     }
     if (opts.json) say(JSON.stringify({ verdict, reasons, base: change.base, fingerprint: change.fingerprint, rounds: holds.length }, null, 2));
     else { say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}  against ${change.base}`); for (const r of reasons) say(`  - ${r}`); }
@@ -400,7 +404,7 @@ const commands: Record<string, Command> = {
     // Judge a branch by the rules it started from, so it cannot loosen its own gate.
     const old = git(root, ["show", `${change.from}:${CONFIG}`], { allowFail: true });
     const config = old.status === 0 ? parseConfig(old.stdout, `${CONFIG} on the base branch`) : loadConfig(root);
-    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...runChecks(root, config.checks), ...unjudged(root, opts.pushed ? pushedCommits(root) : ["HEAD"])];
+    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...runChecks(root, config.checks), ...unjudged(root, opts.pushed ? pushedCommits(root) : [{ commit: "HEAD" }])];
     if (opts.out) {
       fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });
       fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(toSarif("gate", findings, { fingerprint: change.fingerprint }), null, 2)}\n`);

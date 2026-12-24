@@ -120,3 +120,10 @@ test("a locked spec outside the repository still asks", (t) => {
   r.aq("prudence", "start", "--spec", spec); good(r); r.aq("prudence", "review");
   assert.match(r.hook("edit", { tool_input: { file_path: spec } }), ask);
 });
+
+test("a rerun command that wrecks its copy counts as interference too", (t) => {
+  const r = repo(t);
+  r.aq("prudence", "start", "--spec", "spec.md"); good(r); r.aq("prudence", "review");
+  r.write(".aquinas/run/j.json", { requirements: [{ id: "R1", status: "met", evidence: [{ run: "rm .git; echo done", output: "done" }] }, R2] });
+  assert.equal(r.aq("justice", "--report", ".aquinas/run/j.json").code, 3); assert.equal(tally(r).interferenceInCopy, 1);
+});

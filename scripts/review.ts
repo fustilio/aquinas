@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { git, isAncestor, resolveBase, runShell, RUN_DIR, sha, snapshot, tail, UsageError, writeJson, type Change, type Check, type Config } from "./lib.ts";
+import { compare, git, isAncestor, resolveBase, runShell, RUN_DIR, sha, snapshot, tail, UsageError, writeJson, type Change, type Check, type Config } from "./lib.ts";
 import { ledger, note, treeOf, type State } from "./prudence.ts";
 
 /** One pinned version of the change. Every judge gets a private copy of it. */
@@ -67,12 +67,15 @@ export function openReview(root: string, change: Change, judges: string[], specT
 const changedFiles = (dir: string, tree: string): string[] =>
   git(dir, ["-c", "core.quotepath=off", "diff", "--name-only", tree, snapshot(dir)]).stdout.split("\n").filter(Boolean).slice(0, 5);
 
+const noteBroken = (root: string, state: State, review: string, judge: string): void =>
+  note(root, { run: state.id, event: "interference", key: `${review} ${judge} copy`, judge, where: "copy" });
+
 /** The judge's own copy, proven untouched. A result from an altered copy says nothing about the change. */
 export function judgeTree(root: string, state: State, judge: string, live: string): string {
   const review = state.review;
   const dir = treePath(root, judge);
   if (!review?.open) throw new UsageError(`no review is open for ${judge}: run "prudence review" first, or "prudence end" if the run is over`);
-  const broken = () => note(root, { run: state.id, event: "interference", key: `${review.id} ${judge} copy`, judge, where: "copy" });
+  const broken = () => noteBroken(root, state, review.id, judge);
   if (live !== review.fingerprint) note(root, { run: state.id, event: "interference", key: `${review.id} ${judge} checkout`, judge, where: "checkout" });
   try { assertCopy(dir); } catch (e) { broken(); throw e; }
   const changed = changedFiles(dir, review.tree);
@@ -85,8 +88,9 @@ export function judgeTree(root: string, state: State, judge: string, live: strin
 }
 
 /** Put a copy back after rerunning a judge's commands, so their leftovers are not mistaken for interference. */
-export function restoreTree(dir: string, pin: string): void {
-  assertCopy(dir);
+export function restoreTree(root: string, state: State, judge: string): void {
+  const dir = treePath(root, judge), { id = "", pin = "" } = state.review ?? {};
+  try { assertCopy(dir); } catch (e) { noteBroken(root, state, id, judge); throw e; }
   // Not "reset": if a command switched to a branch, that would move the user's branch.
   git(dir, ["-c", "core.hooksPath=/dev/null", "checkout", "-q", "--force", "--detach", pin]);
   git(dir, ["clean", "-fdq", "-e", ".aquinas"]);
@@ -107,15 +111,64 @@ function baseOf(root: string, state: State): string | null {
 export function remember(root: string, state: State): State {
   const tip = commitOf(root, "HEAD"), base = baseOf(root, state);
   if (!tip || !base || tip === state.tip || isAncestor(root, tip, base)) return state;
-  const next = { ...state, tip, branch: git(root, ["branch", "--show-current"]).stdout.trim() || undefined };
+  const branch = currentBranch(root);
+  // Once there is a review to compare with, an unrelated branch that happens to be checked out is left alone.
+  if (state.review?.tree && !isOurs(root, state, tip, branch)) return state;
+  const next = { ...state, tip, branch: branch || undefined };
   writeJson(root, "state.json", next);
   return next;
 }
+const currentBranch = (root: string): string => git(root, ["branch", "--show-current"]).stdout.trim();
 
-/** A commit is this run's work only if it builds on one seen during the run, or on the files that were judged. */
-export function isOurs(root: string, state: State, commit: string): boolean {
-  if (state.tip && isAncestor(root, state.tip, commit)) return true;
-  return !!state.settled && !!state.from && list(root, ["log", "--format=%T", `${state.from}..${commit}`]).includes(state.settled.tree);
+const headLog = (root: string): string[] => git(root, ["log", "-g", "--format=%H %gs", "HEAD"], { allowFail: true }).stdout.split("\n").filter(Boolean).reverse();
+/** How many moves of HEAD Git has logged in this checkout. Marks where a run begins and ends. */
+export const logLength = (root: string): number => headLog(root).length;
+
+/** Commits made in this checkout during the run, with the branch each was made on. Git logs these even if no aquinas command ran. */
+function made(root: string, state: State): { commit: string; branch: string }[] {
+  if (state.logFrom === undefined) return [];
+  const log = headLog(root).slice(state.logFrom, state.logTo).map((l) => ({ commit: l.slice(0, l.indexOf(" ")), what: l.slice(l.indexOf(" ") + 1) }));
+  const moves = log.map((e) => /^checkout: moving from (\S+) to (\S+)$/.exec(e.what));
+  let branch = moves.find(Boolean)?.[1] ?? currentBranch(root);
+  return log.flatMap(({ commit, what }, i) => {
+    branch = moves[i]?.[2] ?? branch;
+    return /^(?:commit\b|cherry-pick|revert|am\b|(?:pull .*)?rebase.*\((?:pick|continue|squash|fixup|reword|edit)\)|merge .*: Merge made)/.test(what) ? [{ commit, branch }] : [];
+  }).slice(-200);
+}
+
+/** Commits that carry the judged work: made here, changing a judged file, and either sharing its new lines or made on the run's branch. */
+function seeds(root: string, state: State): string[] {
+  const { from, settled, review, branch } = state;
+  const judged = settled?.tree ?? review?.tree;
+  if (!from || !judged) return [];
+  const lines = new Map(compare(root, "", from, judged).files.map((f) => [f.path, new Set(f.added.map((l) => l.text.trim()).filter((l) => l.length >= 8))]));
+  return made(root, state).filter((m) => {
+    const parents = git(root, ["rev-list", "--parents", "-n", "1", m.commit]).stdout.trim().split(" ").slice(1);
+    // A merge brings in work; it does not make any.
+    if (parents.length !== 1 || !parents[0] || isAncestor(root, m.commit, from)) return false;
+    return compare(root, "", parents[0], m.commit).files.some((f) => {
+      const want = lines.get(f.path);
+      return !!want && (!want.size || m.branch === branch || f.added.some((l) => want.has(l.text.trim())));
+    });
+  }).map((m) => m.commit);
+}
+
+/**
+ * Is this commit the run's work? Its own line of history must lead back to a commit seen during the run, one that carries
+ * the judged work, or the judged files themselves. Once those have reached the base, a branch cut from there is other work.
+ */
+export function isOurs(root: string, state: State, commit: string, branch?: string, carriers = seeds(root, state)): boolean {
+  if (!state.from) return false;
+  const anchors = new Set([...(state.tip ? [state.tip] : []), ...carriers]);
+  const line = list(root, ["log", "--first-parent", "--format=%H %T", `${state.from}..${commit}`]).map((l) => l.split(" "));
+  const found = line.flatMap(([c = "", tree]) => (anchors.has(c) || tree === state.settled?.tree ? [c] : []));
+  if (!found.length) return false;
+  if ((branch && branch === state.branch) || found.includes(commit)) return true;
+  const base = baseOf(root, state);
+  if (!base) return true;
+  // The base's own log shows whether it once ended exactly at the judged work, so that what follows is a separate merge.
+  const stops = new Set(git(root, ["log", "-g", "--format=%H", base], { allowFail: true }).stdout.split("\n"));
+  return found.some((c) => !stops.has(c) && (isAncestor(root, commit, base) || !isAncestor(root, c, base)));
 }
 
 /** Has this run's work reached the base, and did anything go in that no verdict covered? */
@@ -123,9 +176,11 @@ export function landing(root: string, state: State): { tip: string; unreviewed: 
   const base = baseOf(root, state), { from, settled } = state;
   if (!base || !from) return null;
   const newest = (tips: string[]) => tips.reduce<string | undefined>((a, b) => (!a || isAncestor(root, a, b) ? b : a), undefined);
-  const branches = new Set([state.branch, git(root, ["branch", "--show-current"]).stdout.trim()].filter((b) => b && b !== base.replace(/^origin\//, "")));
-  const refs = [...branches].flatMap((b) => [commitOf(root, `refs/heads/${b}`), commitOf(root, `refs/remotes/origin/${b}`)]).flatMap((c) => (c && isOurs(root, state, c) ? [c] : []));
-  const landed = [...(state.tip ? [state.tip] : []), ...refs].filter((t) => t !== state.old && reached(root, t, base));
+  const branches = new Set([state.branch, currentBranch(root)].filter((b) => b && b !== base.replace(/^origin\//, "")));
+  const carriers = seeds(root, state);
+  const refs = [...branches].flatMap((b) => [`refs/heads/${b}`, `refs/remotes/origin/${b}`].flatMap((ref) => { const c = commitOf(root, ref); return c && isOurs(root, state, c, b, carriers) ? [c] : []; }));
+  const own = made(root, state).flatMap((m) => (isOurs(root, state, m.commit, undefined, carriers) ? [m.commit] : []));
+  const landed = [...(state.tip ? [state.tip] : []), ...own, ...refs].filter((t) => t !== state.old && reached(root, t, base));
   // A branch updated from the base after its merge points at other people's commits, so prefer one that was merged in.
   const trunk = new Set(list(root, ["rev-list", "--first-parent", `${from}..${base}`]));
   const tip = newest(landed.filter((t) => !trunk.has(t))) ?? newest(landed);
@@ -155,9 +210,12 @@ function reached(root: string, tip: string, base: string): boolean {
 }
 
 export function noteLanding(root: string, state: State): ReturnType<typeof landing> {
+  const known = ledger(root).some((e) => "event" in e && e.event === "merged" && e.run === state.id);
+  // Whatever happens after a run has merged and ended belongs to other work.
+  if (known && state.ended) return { tip: state.tip ?? "", unreviewed: 0, trunk: false };
   const l = landing(root, state);
   // After a fast-forward the base's own later commits look like ours, so one of those is not a second merge.
-  const again = l?.trunk && ledger(root).some((e) => "event" in e && e.event === "merged" && e.run === state.id);
+  const again = l?.trunk && known;
   if (l && !again) note(root, { run: state.id, event: "merged", key: l.tip, unreviewed: l.unreviewed });
   return l && again ? { ...l, unreviewed: 0 } : l;
 }

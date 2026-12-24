@@ -101,6 +101,7 @@ test("a merge is noticed even if nothing ran between the late commit and the mer
   assert.deepEqual([tally(s).merges, tally(s).unreviewedMerges], [1, 1]);
   const idle = repo(t);
   idle.git("update-ref", "refs/remotes/origin/main", "main"); idle.aq("prudence", "start", "--spec", "spec.md");
-  idle.write("theirs.txt", "1\n"); idle.git("add", "-A"); idle.git("commit", "-qm", "theirs"); idle.git("update-ref", "refs/remotes/origin/main", "work");
+  const theirs = idle.git("commit-tree", "main^{tree}", "-p", "main", "-m", "theirs").trim();
+  idle.git("update-ref", "refs/remotes/origin/main", theirs); idle.git("merge", "-q", "--ff-only", "origin/main");
   idle.aq("prudence", "end"); assert.equal(tally(idle).merges, 0);
 });

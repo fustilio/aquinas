@@ -131,7 +131,7 @@ Everything runs on your machine, with no hosted CI, credits or model calls. If y
 ## Limits
 
 - **Local gates rely on cooperation.** An agent with a shell could forge a report, edit a file without the hook seeing or merge on GitHub without pushing. Outside Claude Code, nothing makes `accept-spec` wait for you. The pre-push gate is harder to miss, but `git push --no-verify` skips it. Only a check on a machine the agent does not control is certain.
-- **Some late changes are still missed.** The gate does not notice a fix amended into the judged commit when you push it from another branch, or any late commit when you work directly on a local base branch with no remote. A merge is not counted if the judged work and a later fix went into one commit. A spec edited in one run is accepted again after an unrelated run in between.
+- **Some late changes are still missed.** The gate does not notice a late commit when you work directly on a local base branch with no remote. A merge of work that was committed in another clone may not be counted. A spec edited in one run is accepted again after an unrelated run in between.
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.
