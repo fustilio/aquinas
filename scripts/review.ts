@@ -98,16 +98,23 @@ export function restoreTree(root: string, state: State, judge: string): void {
 const list = (root: string, args: string[]): string[] => git(root, args).stdout.split("\n").filter(Boolean);
 
 /** The base may be a parent branch that was deleted after it merged. That must not trap the run. */
+function baseName(root: string, base: string): string | null {
+  for (const b of [base, undefined]) try { return resolveBase(root, b); } catch { /* Try the default branch, where the parent went. */ }
+  return null;
+}
 function baseOf(root: string, base: string): string | null {
-  try { return git(root, ["rev-parse", `${resolveBase(root, base)}^{commit}`]).stdout.trim(); } catch { return null; }
+  const name = baseName(root, base);
+  return name && git(root, ["rev-parse", `${name}^{commit}`]).stdout.trim();
 }
 
 export const LABEL = "Aquinas-Run";
 const who = { GIT_AUTHOR_NAME: "aquinas", GIT_AUTHOR_EMAIL: "aquinas@localhost", GIT_COMMITTER_NAME: "aquinas", GIT_COMMITTER_EMAIL: "aquinas@localhost" };
 const pinTree = (root: string, from: string, tree: string): string =>
   git(root, ["commit-tree", tree, "-p", from, "-m", "Change under review"], { env: who }).stdout.trim();
-/** A judged change, kept as a commit so that Git can replay it on a base that has moved. "early" counts its commits from before the run. */
-export interface Judged { from: string; tree: string; pin: string; early: number }
+/** Git deletes commits that nothing points to, and this one may be needed weeks later. */
+function keep(root: string, pin: string): string { git(root, ["update-ref", `refs/aquinas/${pin}`, pin]); return pin; }
+/** A judged change, kept as a commit so that Git can replay it on a base that has moved. "early" lists its commits that this run did not label. */
+export interface Judged { from: string; tree: string; pin: string; early: string[] }
 /** What is kept of a run so that its merge can be recognised later, perhaps after another run has begun. */
 export interface Tracked { id: string; base: string; from: string; labels: string[]; commits: string[]; judged: Judged[] }
 export const track = (s: State): Tracked[] => (s.from ? [{ id: s.id, base: s.base, from: s.from, labels: s.labels ?? [s.id], commits: s.commits ?? [], judged: s.judged ?? [] }] : []);
@@ -116,7 +123,7 @@ const tracked = (state: State): Tracked[] => [...(state.past ?? []), ...track(st
 interface Logged { commit: string; tree: string; parents: string[]; labels: string[] }
 /** Labels are read from the whole message, because a squash merge can leave them in the middle of it. */
 const logged = (root: string, range: string[]): Logged[] =>
-  git(root, ["log", "--topo-order", "--format=%H %T %P%n%B%x00", ...range]).stdout.split("\0").map((e) => e.trim()).filter(Boolean).map((e) => {
+  git(root, ["log", "--no-show-signature", "--topo-order", "--format=%H %T %P%n%B%x00", ...range]).stdout.split("\0").map((e) => e.trim()).filter(Boolean).map((e) => {
     const [commit = "", tree = "", ...parents] = (e.split("\n")[0] ?? "").split(" ");
     return { commit, tree, parents, labels: [...e.matchAll(new RegExp(`^\\s*${LABEL}: (\\S+)\\s*$`, "gm"))].map((m) => m[1] ?? "") };
   });
@@ -132,12 +139,13 @@ export function onBranch(root: string, state: State): string[] {
   return [...new Set([...(state.commits ?? []), ...(base ? list(root, ["rev-list", "-n", "500", "HEAD", `^${base}`]) : [])])].slice(-1000);
 }
 export function judgedNow(root: string, state: State, from: string, tree: string): Judged[] {
-  const early = logged(root, ["HEAD", `^${from}`]).filter((c) => !owners(c, track({ ...state, commits: [] })).length).length;
-  return [...(state.judged ?? []).filter((j) => j.tree !== tree || j.from !== from), { from, tree, pin: pinTree(root, from, tree), early }];
+  const early = logged(root, ["HEAD", `^${from}`]).filter((c) => !owners(c, track({ ...state, commits: [] })).length).map((c) => c.commit);
+  return [...(state.judged ?? []).filter((j) => j.tree !== tree || j.from !== from), { from, tree, pin: keep(root, pinTree(root, from, tree)), early }];
 }
 
 /** Where remotes have this base branch. A local copy proves nothing: a push may be what publishes it. */
-function published(root: string, base: string): string[] {
+function published(root: string, wanted: string): string[] {
+  const base = baseName(root, wanted) ?? wanted;
   const remotes = list(root, ["for-each-ref", "--format=%(refname)", "refs/remotes"]);
   const known = remotes.find((r) => r === `refs/remotes/${base}`);
   const name = known ? known.split("/").slice(3).join("/") : base;
@@ -146,7 +154,19 @@ function published(root: string, base: string): string[] {
 export const isPublished = (root: string, commit: string, base: string): boolean => published(root, base).some((r) => isAncestor(root, commit, r));
 export function holdsRun(root: string, state: State, commit: string): boolean {
   const known = published(root, state.base).map((r) => `^${r}`);
-  return track(state).some((run) => logged(root, [commit, `^${run.from}`, ...known]).some((c) => run.commits.includes(c.commit) || owners(c, [run]).length));
+  return [...track(state), ...(state.past ?? []).filter((r) => state.guards?.includes(r.id))].some((run) => logged(root, [commit, `^${run.from}`, ...known]).some((c) => run.commits.includes(c.commit) || owners(c, [run]).length));
+}
+
+/** Merges stay unlabelled, so what a run merges in is noted here as it happens. Updates from the base are not the run's doing. */
+export function noteMerge(root: string, state: State, heads: string[]): void {
+  const base = baseOf(root, state.base);
+  const brought = heads.filter((h) => !isPublished(root, h, state.base) && !(base && isAncestor(root, h, base)));
+  if (brought.length) fs.appendFileSync(path.join(root, RUN_DIR, "brought"), brought.map((h) => `${state.id} ${h}\n`).join(""));
+}
+function broughtBy(root: string): Map<string, string[]> {
+  const file = path.join(root, RUN_DIR, "brought");
+  const lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => l.split(" ")) : [];
+  return new Map([...Map.groupBy(lines, ([, head = ""]) => head)].map(([head, ls]) => [head, ls.map(([id = ""]) => id)]));
 }
 
 /** Which of these runs have reached the base, and whether everything that went in with each had been judged. */
@@ -157,28 +177,30 @@ function landings(root: string, base: string, runs: Tracked[]): Map<string, bool
   const out = new Map([...own.values()].flat().map((r) => [r.id, true]));
   if (!own.size) return out;
   const verdicts = runs.flatMap((r) => r.judged), covered = new Set<string>();
-  // Files exactly as judged: everything that led to them was part of what was judged.
-  for (const c of log.values()) for (const v of verdicts) if (c.tree === v.tree) for (const x of list(root, ["rev-list", c.commit, `^${v.from}`])) covered.add(x);
+  for (const v of verdicts) for (const c of v.early) covered.add(c);
+  // Files exactly as judged: everything that led to them was part of what was judged. If someone else's commit restored them, it was not.
+  for (const c of log.values()) for (const v of verdicts) if (c.tree === v.tree && own.has(c.commit)) for (const x of list(root, ["rev-list", c.commit, `^${v.from}`])) covered.add(x);
   // Otherwise, replay the judged change on what was there before. The result must be exactly what landed.
   const replays = new Map<string, string>();
   const replay = (onto: string, v: Judged): string => {
     const key = `${onto} ${v.pin}`;
-    if (!replays.has(key)) { const x = git(root, ["merge-tree", "--write-tree", onto, v.pin], { allowFail: true }); replays.set(key, x.status === 0 ? x.stdout.trim() : ""); }
+    if (!replays.has(key)) { const x = git(root, ["merge-tree", "--write-tree", "--no-messages", onto, v.pin], { allowFail: true }); replays.set(key, x.status === 0 ? x.stdout.trim() : ""); }
     return replays.get(key) ?? "";
   };
   const line = (from: string): Logged[] => { const l: Logged[] = []; for (let c = log.get(from); c; c = log.get(c.parents[0] ?? "")) l.unshift(c); return l; };
   const match = (l: Logged[]): void => l.forEach((c, i) => {
     for (const v of verdicts) {
-      const near = l.slice(i, i + v.early + 1).some((x) => own.has(x.commit)), onto = c.parents[0];
-      if (!near || !onto) continue;
-      let end = i;
-      while (l[end + 1] && (own.has(l[end + 1]?.commit ?? "") || end + 1 < i + v.early)) end++;
-      const want = replay(onto, v), last = l.slice(i, end + 1).findLastIndex((x) => x.tree === want);
+      // A rebase gives the commits without a label new names, so allow for as many as were judged.
+      let end = i, spare = v.early.length;
+      while (l[end] && (own.has(l[end]?.commit ?? "") || spare-- > 0)) end++;
+      const span = l.slice(i, end), onto = c.parents[0];
+      if (!onto || !span.some((x) => own.has(x.commit))) continue;
+      const want = replay(onto, v), last = span.findLastIndex((x) => x.tree === want);
       for (const x of l.slice(i, i + last + 1)) covered.add(x.commit);
     }
   });
   match(line(base));
-  const sides: { l: Logged[]; from: string }[] = [];
+  const sides: { l: Logged[]; fresh: Set<string> }[] = [];
   for (const m of log.values()) for (const p of m.parents.slice(1)) {
     const [first = ""] = m.parents;
     if (!line(p).some((c) => own.has(c.commit))) continue;
@@ -188,13 +210,25 @@ function landings(root: string, base: string, runs: Tracked[]): Map<string, bool
     // The branch as a whole, which may have had its base merged into it on the way.
     const from = git(root, ["merge-base", first, p]).stdout.trim(), tree = log.get(p)?.tree;
     if (verdicts.some((v) => replay(from, v) === tree)) for (const c of l) covered.add(c.commit);
-    sides.push({ l, from });
+    sides.push({ l, fresh });
   }
-  for (const [c, rs] of own) if (!covered.has(c)) for (const r of rs) out.set(r.id, false);
+  // A squash repeats the labels of earlier runs on the same branch whose work had already landed. The newest run is always to blame.
+  const clean = new Set([...own].flatMap(([c, rs]) => (covered.has(c) ? rs : [])));
+  for (const [c, rs] of own) if (!covered.has(c)) for (const r of rs) if (!clean.has(r) || r === rs.at(-1)) out.set(r.id, false);
+  const unknown = (c: string): boolean => (log.get(c)?.parents.length ?? 2) === 1 && !own.has(c) && !covered.has(c);
+  const brings = (c: Logged): string[] => (c.parents.length > 1 ? list(root, ["rev-list", ...c.parents.slice(1), `^${c.parents[0]}`]) : [c.commit]);
   // An unlabelled commit on top of the run's work in a merged branch came in with it, for example an edit made on GitHub.
-  for (const { l } of sides) {
+  for (const { l, fresh } of sides) {
     const above = l.slice(l.findIndex((c) => own.has(c.commit)));
-    if (above.some((c) => c.parents.length === 1 && !own.has(c.commit) && !covered.has(c.commit))) for (const c of above) for (const r of own.get(c.commit) ?? []) out.set(r.id, false);
+    if (above.some((c) => brings(c).some((x) => fresh.has(x) && unknown(x)))) for (const c of above) for (const r of own.get(c.commit) ?? []) out.set(r.id, false);
+  }
+  // So did anything the run itself merged on top of its work. After a fast-forward, only the note made then can show that.
+  const brought = broughtBy(root);
+  for (const m of log.values()) {
+    const by = m.parents.slice(1).flatMap((p) => brought.get(p) ?? []);
+    if (!by.length || !brings(m).some(unknown)) continue;
+    const under = new Set(line(m.commit).flatMap((c) => own.get(c.commit) ?? []));
+    for (const r of under) if (r.labels.some((id) => by.includes(id))) out.set(r.id, false);
   }
   return out;
 }

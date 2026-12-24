@@ -11,7 +11,7 @@ import { isProtected, temperance } from "./temperance.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
 import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
-import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
+import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, noteMerge, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
 
@@ -110,8 +110,9 @@ function publish(root: string, tool: string, findings: Finding[], change: Change
 
 /** The label lets the gate and the counts recognise a run's commits. Failing to add it must never cost anyone a commit. */
 const LABEL_HOOK = { name: "commit-msg", args: 'label "$1"', done: "Commits made during a run now carry its label", ifMoved: "exit 0", after: "|| true" };
-/** "git cherry-pick" and "git revert" skip commit-msg, so they are caught here. */
+/** "git cherry-pick", "git revert" and "git am" skip commit-msg, so they are caught by these. */
 const PICK_HOOK = { ...LABEL_HOOK, name: "prepare-commit-msg", args: 'label "$1" "${2:-none}"' };
+const MAIL_HOOK = { ...LABEL_HOOK, name: "applypatch-msg", args: 'label "$1" mail' };
 const GATE_HOOK = { name: "pre-push", args: "gate --pushed", done: "The gate now runs before every push from this clone", ifMoved: "exit 1", after: "|| exit 1" };
 type Hook = typeof LABEL_HOOK;
 const hookFile = (root: string, name: string): string => path.resolve(root, git(root, ["rev-parse", "--git-path", `hooks/${name}`]).stdout.trim());
@@ -125,8 +126,8 @@ function installHook(root: string, hook: Hook): string | null {
   if (fs.existsSync(file)) {
     const text = fs.readFileSync(file, "utf8");
     if (text.includes(line)) { say(`The ${hook.name} hook is already installed.`); return null; }
-    // A hook this tool wrote earlier is ours to update.
-    if (!/^#!\/bin\/sh\n# Installed by aquinas\./.test(text)) return `a ${hook.name} hook already exists at ${file}. Add this line to it:\n  ${line} ${hook.after}`;
+    // A hook this tool wrote earlier is ours to update, unless someone has added to it.
+    if (!/^#!\/bin\/sh\n# Installed by aquinas\..*\nif \[ ! -f '.*' \]; then\n  echo "aquinas has moved\..*\n  exit [01]\nfi\nnode '.*' (?:gate|label) .*\n$/.test(text)) return `a ${hook.name} hook already exists at ${file}. Add this line to it:\n  ${line} ${hook.after}`;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `#!/bin/sh
@@ -142,7 +143,7 @@ ${line} ${hook.after}
 }
 
 function installGate(root: string): number {
-  const problems = [LABEL_HOOK, PICK_HOOK, GATE_HOOK].flatMap((h) => installHook(root, h) ?? []);
+  const problems = [LABEL_HOOK, PICK_HOOK, MAIL_HOOK, GATE_HOOK].flatMap((h) => installHook(root, h) ?? []);
   if (problems.length) throw new UsageError(problems.join("\n"));
   return 0;
 }
@@ -294,12 +295,15 @@ const commands: Record<string, Command> = {
       // Starting again on unfinished work takes over its verdict and its commits. Otherwise the earlier run is kept, to spot its merge later.
       const carry = before && !isOver(before) && !landed ? before : undefined;
       const settled = carry?.settled;
-      const past = [...(before?.past ?? []), ...(before && !carry ? track(before) : [])];
-      if (before && !isOver(before) && !carry) note(root, { run: before.id, event: "ended", key: before.id });
+      // Work that already had its SHIP is a run of its own, even if nobody ended it. The gate still watches its commits.
+      const done = carry?.settled?.verdict === "ship" && !carry.settled.void;
+      const past = [...(before?.past ?? []), ...(before && (!carry || done) ? track(before) : [])];
+      const guards = carry && [...(carry.guards ?? []), ...(done ? [carry.id] : [])];
+      if (before && !isOver(before) && (!carry || done)) note(root, { run: before.id, event: "ended", key: before.id });
       closeTrees(root);
       for (const f of [...bench(config.judges).map(resultFile), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       const id = `${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}-${sha(`${process.pid}${process.hrtime.bigint()}`).slice(0, 4)}`;
-      writeJson(root, "state.json", { id, active: true, spec, specHash: sha(text), base, from, skips: {}, holds: [], ended: false, settled, labels: [...(carry?.labels ?? []), id], commits: carry?.commits, judged: carry?.judged, past });
+      writeJson(root, "state.json", { id, active: true, spec, specHash: sha(text), base, from, skips: {}, holds: [], ended: false, settled, labels: [...((!done && carry?.labels) || []), id], commits: done ? [] : carry?.commits, judged: done ? [] : carry?.judged, past, guards });
       if (!labelled(root)) say("Commits will not be labelled, so merges of this run may not be recognised. Install the hooks with: aquinas gate --install");
       say(`Run ${id} started: ${reqs.length} requirement(s), judged against ${base}.`);
       say(`Limits: ${config.limits.files} files, ${config.limits.lines} lines, ${config.limits.rounds} failed rounds.`);
@@ -363,7 +367,7 @@ const commands: Record<string, Command> = {
       closeTrees(root);
       for (const f of [...bench(loadConfig(root).judges).map(resultFile), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       note(root, { run: state.id, event: "spec-accepted", key: `${sha(text)} ${new Date().toISOString()}`, reason: opts.reason.trim() });
-      writeJson(root, "state.json", { ...state, active: true, specHash: sha(text), holds: [], skips: {}, settled: state.settled && { ...state.settled, void: true }, judged: [], review: state.review && { ...state.review, open: false } });
+      writeJson(root, "state.json", { ...state, active: true, specHash: sha(text), holds: [], skips: {}, settled: state.settled && { ...state.settled, void: true }, review: state.review && { ...state.review, open: false } });
       say(`New spec accepted: ${reqs.length} requirement(s). Failed rounds are back to 0 and every judge must run again.`);
       return 0;
     }
@@ -412,16 +416,17 @@ const commands: Record<string, Command> = {
     return EXIT[verdict];
   },
 
-  /** Called by the two message hooks. Merge commits bring work in rather than make it, so they stay unlabelled. */
+  /** Called by the message hooks. Merge commits bring work in rather than make it, so they stay unlabelled. */
   label([file, source]) {
     const root = repoRoot();
     const edited = process.env.GIT_EDITOR !== ":";
-    // While the message is still to be written, a label would keep an abandoned commit alive.
-    if (source && (edited || source === "merge")) return 0;
-    // A picked or rebased commit that already carries a label is still the work of that run.
-    if (source && fs.readFileSync(file ?? "", "utf8").includes(`\n${LABEL}: `)) return 0;
     const state = openRun(root);
-    if (!file || !state || fs.existsSync(path.resolve(root, git(root, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim()))) return 0;
+    if (!file || !state) return 0;
+    const heads = path.resolve(root, git(root, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim());
+    if (fs.existsSync(heads)) { noteMerge(root, state, fs.readFileSync(heads, "utf8").split("\n").filter(Boolean)); return 0; }
+    // While the message is still to be written, a label would keep an abandoned commit alive. These sources already have one;
+    // Git says "merge" for a revert or cherry-pick that opens an editor.
+    if (source && edited && !["message", "merge", "mail"].includes(source)) return 0;
     const line = `${LABEL}: ${state.id}`;
     // Emptying the message is how people abort a commit, so an empty one must stay empty.
     const written = fs.readFileSync(file, "utf8").replace(/^.*-{8,} >8 -{8,}\n[^]*$/m, "");
