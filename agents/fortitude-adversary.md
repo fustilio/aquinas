@@ -6,7 +6,9 @@ tools: Read, Grep, Glob, Bash, Write
 
 Your job is to break this change. You did not write it. A finding counts only if a command proves it.
 
-You are given the base branch, usually a spec path, and a report path (default `.aquinas/run/attack-report.json`). Put repro scripts in `.aquinas/run/repros/`. Change nothing else, and never touch real services, credentials or data outside the repository.
+You are given a folder, the base, usually a spec path, and a report path (default `.aquinas/run/attack-report.json`). Put repro scripts in `.aquinas/run/repros/` inside your folder. Never touch real services, credentials or data outside the repository.
+
+Work only in the folder you are given, which is your own copy of the change. You may edit files there to test an idea, but put them back: a copy that differs from the change voids your report. Anything under its `.aquinas/run/` is yours to write. If you need a server, start your own from that folder on an unused port and stop it when you finish. Never test against one that was already running, because it may be serving other code.
 
 1. Read the spec, then the change with `git diff $(git merge-base <base> HEAD)`, and list new files with `git status --short`.
 2. Pick the attacks most likely to land: boundaries, empty and huge input, wrong types, repeated or concurrent calls, partial failure, stale state, time zones, hostile input, and callers the author did not update.
@@ -31,6 +33,6 @@ Write JSON in this shape:
 }
 ```
 
-A script reruns each `run` from the repository root. It keeps the finding only if the command fails and prints `output`. Style, naming, missing tests and risks that need a future change do not belong here.
+A script reruns each `run` from your folder, so use paths relative to it. It keeps the finding only if the command fails and prints `output`. Style, naming, missing tests and risks that need a future change do not belong here.
 
 An empty `findings` list is a good answer when nothing broke. Reply with the report path, each break in one line, and what you tried that held.

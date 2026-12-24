@@ -1,7 +1,7 @@
 {
   "name": "aquinas",
   "displayName": "Aquinas",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Four tools for judging agent-written changes, named for the cardinal virtues: prudence decides, justice checks the spec, fortitude tries to break it, temperance keeps it small.",
   "author": {
     "name": "Francis Lee",

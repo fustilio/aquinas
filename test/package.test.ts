@@ -28,6 +28,7 @@ test("every rule the code can raise is documented", () => {
     const src = read(`scripts/${t}.ts`);
     return [...src.matchAll(new RegExp(`"(${t}/[a-z-]+)"`, "g")), ...src.matchAll(/\bask\("([a-z-]+)"/g)].map(([, rule = ""]) => (rule.includes("/") ? rule : `${t}/${rule}`));
   });
-  assert.ok(code.length > 14);
+  for (const [, rule = ""] of read("scripts/aquinas.ts").matchAll(/finding\("(prudence\/[a-z-]+)"/g)) code.push(rule);
+  assert.ok(code.length > 14 && code.includes("prudence/unjudged-commits"));
   for (const rule of new Set(code)) assert.ok(docs.includes(`\`${rule}\``), `${rule} is missing from docs/findings.md`);
 });

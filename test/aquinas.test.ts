@@ -3,45 +3,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { good, judgeAll, R1, R2, repo, REPORT, SPEC } from "./repo.ts";
 import { matches, parseConfig, parsePatch, type Level } from "../scripts/lib.ts";
 import { bench, weigh, type Result } from "../scripts/prudence.ts";
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CLI = path.join(HERE, "../scripts/aquinas.ts");
-const SPEC = "# Greeting\n\n- R1: `greet` returns a greeting with the name.\n- R2: The old `hello` helper is gone.\n";
-
-type Repo = ReturnType<typeof repo>;
-function repo(t: TestContext, { config, files = {} }: { config?: object; files?: Record<string, string> } = {}) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aq test ")));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
-  const sh = (cmd: string, args: string[], input?: string) => spawnSync(cmd, args, { cwd: dir, encoding: "utf8", env, input });
-  const r = {
-    dir,
-    git: (...a: string[]) => { const x = sh("git", a); assert.equal(x.status, 0, x.stderr); return x.stdout; },
-    write: (f: string, s: string | object) => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), typeof s === "string" ? s : JSON.stringify(s)); },
-    aq: (...a: string[]) => { const x = sh(process.execPath, [CLI, ...a]); return { code: x.status, out: x.stdout + x.stderr }; },
-    hook: (kind: string, input: object) => sh(process.execPath, [CLI, "hook", kind], JSON.stringify({ cwd: dir, ...input })).stdout,
-  };
-  r.git("init", "-q", "-b", "main");
-  r.write("src/a.js", "export const hello = () => 'hi';\n");
-  r.write("test/a.test.js", "test('one', () => { expect(1).toBe(1); });\ntest('two', () => { expect(2).toBe(2); });\n");
-  r.write("spec.md", SPEC);
-  if (config) r.write(".aquinas/config.json", config);
-  for (const [f, s] of Object.entries(files)) r.write(f, s);
-  r.git("add", "-A"); r.git("commit", "-qm", "base"); r.git("checkout", "-qb", "work");
-  return r;
-}
-const good = (r: Repo) => r.write("src/a.js", "export const greet = (name) => `Hello, ${name}`;\n");
-const R1 = { id: "R1", status: "met", evidence: [{ file: "src/a.js", line: 1, quote: "`Hello, ${name}`" }] };
-const R2 = { id: "R2", status: "met", evidence: [{ absent: "const hello" }] };
-const REPORT = { requirements: [R1, R2] };
-function judgeAll(r: Repo, report: object = REPORT, attack: object = { findings: [] }) {
-  r.write(".aquinas/run/j.json", report); r.write(".aquinas/run/f.json", attack);
-  return [r.aq("temperance"), r.aq("justice", "--report", ".aquinas/run/j.json"), r.aq("fortitude", "--attack", ".aquinas/run/f.json")];
-}
 
 test("a clean change ships, and any later edit makes the verdict stale", (t) => {
   const r = repo(t);
@@ -61,6 +26,7 @@ test("a clean change ships, and any later edit makes the verdict stale", (t) => 
 test("justice rejects false evidence and incomplete reports", (t) => {
   const r = repo(t);
   r.aq("prudence", "start", "--spec", "spec.md"); good(r);
+  r.aq("prudence", "review");
   const judge = (reqs: object[]) => { r.write(".aquinas/run/j.json", { requirements: reqs }); return r.aq("justice", "--report", ".aquinas/run/j.json"); };
   assert.equal(judge([R1]).code, 3);
   assert.equal(judge([R1, R2, { id: "R9", status: "met" }]).code, 3);
@@ -166,11 +132,13 @@ test("temperance counts size and guards protected paths", (t) => {
 test("a skip or a changed spec goes to a human", (t) => {
   const r = repo(t);
   r.aq("prudence", "start", "--spec", "spec.md"); good(r); judgeAll(r);
-  r.write("spec.md", SPEC.replace("with the name", "of some kind")); judgeAll(r);
-  assert.match(r.aq("prudence", "decide").out, /^ASK[^]*spec changed/);
+  r.write("spec.md", SPEC.replace("with the name", "of some kind"));
+  assert.match(r.aq("prudence", "status").out, /^HOLD[^]*spec changed/);
+  const x = r.aq("prudence", "review");
+  assert.equal(x.code, 2); assert.match(x.out, /^ASK/);
   const s = repo(t);
   s.aq("prudence", "start", "--spec", "spec.md"); good(s);
-  s.write(".aquinas/run/j.json", REPORT); s.aq("temperance"); s.aq("justice", "--report", ".aquinas/run/j.json");
+  s.write(".aquinas/run/j.json", REPORT); s.aq("prudence", "review"); s.aq("temperance"); s.aq("justice", "--report", ".aquinas/run/j.json");
   assert.equal(s.aq("prudence", "skip", "fortitude").code, 3);
   s.aq("prudence", "skip", "fortitude", "--reason", "copy change only");
   assert.match(s.aq("prudence", "decide").out, /^ASK[^]*copy change only/);
@@ -284,6 +252,7 @@ test("a judge the team adds can hold a change, and cannot be forgotten", (t) => 
   const result = (results: object[]) => { r.write(".aquinas/run/h.sarif", { version: "2.1.0", runs: [{ results }] }); return r.aq("judge", "house-style", "--sarif", ".aquinas/run/h.sarif").code; };
   assert.equal(result([{ ruleId: "style/x", level: "error", message: { text: "no" } }]), 1);
   assert.match(r.aq("prudence", "decide").out, /^HOLD[^]*house-style: 1 failure/);
+  r.aq("prudence", "review");
   assert.equal(result([]), 0);
   assert.match(r.aq("prudence", "decide").out, /^SHIP/);
   r.write("src/b.js", "1;\n"); judgeAll(r);

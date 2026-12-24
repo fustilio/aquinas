@@ -4,21 +4,24 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  CONFIG, DEFAULTS, errorText, fromSarif, git, insideRepo, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, STATIONS, toSarif, UsageError, VERSION, writeJson,
+  compare, CONFIG, DEFAULTS, errorText, finding, fromSarif, git, insideRepo, isAncestor, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, snapshot, STATIONS, toSarif, UsageError, VERSION, writeJson,
   type Change, type Check, type Finding, type Loose,
 } from "./lib.ts";
 import { isProtected, temperance } from "./temperance.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
-import { bench, habits, loadResults, record, resultFile, specChanged, weigh, type Decision, type State } from "./prudence.ts";
+import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
+import { alreadyIn, CHECKS, closeTrees, counts, isOurs, judgeTree, landing, lockedSpec, noteLanding, openReview, remember, restoreTree, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
 
   aquinas init                                   write ${CONFIG}
   aquinas prudence start --spec <file>           begin a run
+  aquinas prudence review                        pin the change and give each judge its own copy
+  aquinas prudence accept-spec --reason <why>    take a changed spec, once the user has agreed
   aquinas prudence skip <tool> --reason <why>    leave a tool out, on the record
   aquinas prudence decide                        ship, hold or ask
-  aquinas prudence status | habits | end
+  aquinas prudence status | habits | counts | end
   aquinas temperance                             size limits and protected paths
   aquinas justice list                           the requirements to judge
   aquinas justice --report <file>                check a judge's report and its evidence
@@ -33,7 +36,7 @@ Options: --base <ref>, --json
 Exit codes: 0 pass or ship, 1 hold, 2 ask a human, 3 could not run`;
 
 interface Options {
-  base?: string; spec?: string; report?: string; attack?: string; reason?: string; out?: string; "fail-on"?: string; sarif?: string[]; json?: boolean; install?: boolean; help?: boolean;
+  base?: string; spec?: string; report?: string; attack?: string; reason?: string; out?: string; "fail-on"?: string; sarif?: string[]; json?: boolean; install?: boolean; pushed?: boolean; help?: boolean;
 }
 type Command = (args: string[], opts: Options) => number;
 
@@ -63,6 +66,42 @@ function context(opts: Options) {
   return { root, config, state, change };
 }
 
+/** Where a judge's claims are checked: its own pinned copy during a run, the checkout otherwise. */
+function bar(judge: string, opts: Options) {
+  const root = repoRoot();
+  const config = loadConfig(root);
+  const state = openRun(root);
+  if (!state) { const c = context(opts); return { ...c, state: null, at: root, restore: undefined }; }
+  noticeSpecEdit(root, state);
+  const at = judgeTree(root, state, judge, readChange(root, state.base).fingerprint);
+  if (!state.review) throw new UsageError('no review is open: run "prudence review" first');
+  const { base, from, tree, pin, checks } = state.review;
+  // The checks were fixed when the review opened, so editing the config meanwhile cannot drop one.
+  return { root, config: { ...config, checks }, state, change: compare(root, base, from, tree), at, restore: () => restoreTree(at, pin) };
+}
+
+const isOver = (s: State): boolean => s.ended ?? !s.active;
+function openRun(root: string): State | null {
+  const state = readJson<State>(root, "state.json");
+  return state && !isOver(state) ? state : null;
+}
+
+/** One spelling for a spec, symlinks resolved, so that every later comparison agrees. */
+const specPath = (root: string, spec: string): string => insideRepo(root, spec) ?? path.resolve(root, spec);
+
+/** Counts each edit of the spec once, from the moment the first review began. */
+function noticeSpecEdit(root: string, state: State): boolean {
+  const changed = specChanged(root, state);
+  if (!state.review) return changed;
+  const p = path.resolve(root, state.spec);
+  const now = fs.existsSync(p) ? sha(fs.readFileSync(p, "utf8")) : "deleted";
+  const seen = ledger(root).flatMap((e) => ("event" in e && e.run === state.id && e.event.startsWith("spec-") ? [e] : []));
+  const last = seen.at(-1);
+  if (changed && !(last?.event === "spec-edited" && last.key.startsWith(now))) note(root, { run: state.id, event: "spec-edited", key: `${now} ${seen.length}` });
+  if (!changed && last?.event === "spec-edited") note(root, { run: state.id, event: "spec-restored", key: `${now} ${seen.length}` });
+  return changed;
+}
+
 function publish(root: string, tool: string, findings: Finding[], change: Change, opts: Options, extra: Loose = {}): void {
   const doc = toSarif(tool, findings, { fingerprint: change.fingerprint, ...extra });
   writeJson(root, resultFile(tool), doc);
@@ -73,10 +112,11 @@ function publish(root: string, tool: string, findings: Finding[], change: Change
 function installGate(root: string): number {
   const file = path.resolve(root, git(root, ["rev-parse", "--git-path", "hooks/pre-push"]).stdout.trim());
   const script = fileURLToPath(import.meta.url).replace(/'/g, "'\\''");
-  const line = `node '${script}' gate`;
+  const line = `node '${script}' gate --pushed`;
   if (fs.existsSync(file)) {
     if (fs.readFileSync(file, "utf8").includes(line)) { say("The gate is already installed."); return 0; }
-    throw new UsageError(`a pre-push hook already exists at ${file}. Add this line to it:\n  ${line} || exit 1`);
+    // A hook this tool wrote earlier is ours to update.
+    if (!/^#!\/bin\/sh\n# Installed by aquinas\./.test(fs.readFileSync(file, "utf8"))) throw new UsageError(`a pre-push hook already exists at ${file}. Add this line to it:\n  ${line} || exit 1`);
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `#!/bin/sh
@@ -89,6 +129,35 @@ ${line}
 `, { mode: 0o755 });
   say(`The gate now runs before every push from this clone: ${file}`);
   return 0;
+}
+
+function sayLanding(l: ReturnType<typeof landing>): void {
+  if (l?.unreviewed) say(`Warning: this work was merged with ${l.unreviewed} commit(s) that no verdict covered.`);
+}
+
+/** Git hands a pre-push hook one line for each ref: local name, local commit, remote name, remote commit. */
+function pushedCommits(root: string): string[] {
+  const lines = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
+  // Another hook, such as the one from git-lfs, may have read the list first. Then judge what is checked out.
+  if (!lines.length) return ["HEAD"];
+  return lines.flatMap((l) => l.split(" ")[1] ?? []).filter((c) => /[1-9a-f]/.test(c)).map((c) => git(root, ["rev-parse", `${c}^{commit}`]).stdout.trim());
+}
+const merged = (root: string, commit: string, base: string): boolean => {
+  try { return isAncestor(root, commit, resolveBase(root, base)); } catch { return false; }
+};
+
+/** A settled verdict covers only what was judged, so later commits need a new one before they leave this machine. */
+function unjudged(root: string, commits: string[]): Finding[] {
+  const saved = openRun(root);
+  if (!saved) return [];
+  const state = remember(root, saved);
+  const { settled } = state;
+  if (!settled) return [];
+  const head = git(root, ["rev-parse", "HEAD"]).stdout.trim();
+  const pending = commits.filter((c) => (c === "HEAD" || c === head || isOurs(root, state, c)) && !merged(root, c, state.base));
+  if (!pending.length) return [];
+  if (!settled.void && pending.every((c) => treeOf(root, c) === settled.tree)) return settled.verdict === "hold" ? [finding("prudence/held", "warning", "The last verdict on these commits was HOLD.")] : [];
+  return [finding("prudence/unjudged-commits", settled.verdict === "hold" ? "warning" : "error", `The commits here are not what the last verdict (${settled.verdict.toUpperCase()}) covered, so it does not stand for them. Run prudence review and judge again, or prudence end if this is other work.`)];
 }
 
 const commands: Record<string, Command> = {
@@ -121,6 +190,8 @@ const commands: Record<string, Command> = {
     const root = repoRoot();
     const spec = opts.spec ?? readJson<State>(root, "state.json")?.spec;
     if (!spec) throw new UsageError("no spec: pass --spec <file> or begin with prudence start");
+    const run = openRun(root);
+    if (run && specPath(root, spec) !== run.spec) throw new UsageError(`this run is judged against ${run.spec}, not ${spec}`);
     if (sub === "list") {
       const { reqs } = readSpec(root, spec);
       if (opts.json) say(JSON.stringify(reqs, null, 2)); else for (const r of reqs) say(`${r.id}: ${r.text}`);
@@ -128,27 +199,31 @@ const commands: Record<string, Command> = {
     }
     if (sub) throw new UsageError(`unknown justice command: ${sub}`);
     if (!opts.report) throw new UsageError("justice needs --report <file>");
-    const { change } = context(opts);
-    const { findings, total, met } = justice(root, spec, readInput(root, opts.report));
-    publish(root, "justice", findings, change, opts, { spec, specHash: sha(fs.readFileSync(path.resolve(root, spec), "utf8")), met, total });
+    const { change, at, restore } = bar("justice", opts);
+    const { findings, total, met } = justice(at, run?.spec ?? spec, readInput(root, opts.report), restore && run?.review && { spec: lockedSpec(at), pin: run.review.pin, restore });
+    publish(root, "justice", findings, change, opts, { spec, specHash: run?.specHash ?? sha(readText(root, spec)), met, total });
     if (!opts.json) { say(`justice: ${met} of ${total} requirement(s) met with proof, ${findings.length} finding(s)`); show(findings); }
     return worst(findings);
   },
 
   fortitude(_, opts) {
-    const { root, config, change } = context(opts);
+    const { root, config, change, state, at, restore } = bar("fortitude", opts);
     const findings = weakenedGates(change);
     let dropped: string[] = [];
-    if (opts.attack) { const r = reproduce(root, readInput(root, opts.attack)); findings.push(...r.kept); dropped = r.dropped; }
+    if (opts.attack) { const r = reproduce(at, readInput(root, opts.attack), restore); findings.push(...r.kept); dropped = r.dropped; }
     const changed = new Set(change.files.map((f) => f.path));
     for (const file of opts.sarif ?? []) {
       for (const f of fromSarif(readText(root, file), file)) {
-        if (f.file && path.isAbsolute(f.file)) f.file = insideRepo(root, f.file) ?? f.file;
+        if (f.file && path.isAbsolute(f.file)) f.file = insideRepo(at, f.file) ?? insideRepo(root, f.file) ?? f.file;
         if (!f.file || changed.has(f.file)) findings.push(f);
       }
     }
-    findings.push(...runChecks(root, config.checks));
-    if (readChange(root, change.base).fingerprint !== change.fingerprint) {
+    // bar() has already noted whether the checkout moved, so do not count that again here.
+    const room = state ? judgeTree(root, state, CHECKS, change.fingerprint) : at;
+    findings.push(...runChecks(room, config.checks));
+    const altered = snapshot(room) !== change.tree;
+    if (state?.review) restoreTree(room, state.review.pin);
+    if (altered) {
       throw new UsageError("running the checks changed files in the repository, so no verdict would hold. Ignore their output in .gitignore, or stop them writing it");
     }
     const incomplete = opts.attack ? undefined : "nobody has tried to break the change; pass --attack <file>";
@@ -157,6 +232,7 @@ const commands: Record<string, Command> = {
       say(`fortitude: ${config.checks.length} check(s) run, ${findings.length} finding(s)${dropped.length ? `, ${dropped.length} unproven claim(s) dropped` : ""}`);
       show(findings);
       for (const d of dropped) say(`  dropped  ${d}`);
+      if (state && !config.setup && findings.some((f) => f.rule === "fortitude/check-failed")) say(`  note  checks ran in ${path.relative(root, room)}. If they only lack installed files, set "setup" in ${CONFIG}`);
       if (!config.checks.length) say(`  note  no checks are configured in ${CONFIG}`);
       if (incomplete) say(`  note  incomplete: ${incomplete}`);
     }
@@ -164,10 +240,10 @@ const commands: Record<string, Command> = {
   },
 
   judge([name], opts) {
-    const { root, config, change } = context(opts);
-    const known = config.judges.map((j) => j.name);
+    const known = loadConfig(repoRoot()).judges.map((j) => j.name);
     if (!name || !known.includes(name)) throw new UsageError(known.length ? `name one of your judges: ${known.join(", ")}` : `no judges are configured; add them under "judges" in ${CONFIG}`);
     if (!opts.sarif?.length) throw new UsageError(`judge ${name} needs --sarif <file>; an empty result is a valid pass`);
+    const { root, change } = bar(name, opts);
     const findings = opts.sarif.flatMap((file) => fromSarif(readText(root, file), file));
     publish(root, name, findings, change, opts);
     if (!opts.json) { say(`${name}: ${findings.length} finding(s)`); show(findings); }
@@ -189,9 +265,23 @@ const commands: Record<string, Command> = {
       if (!opts.spec) throw new UsageError("prudence start needs --spec <file>");
       const { text, reqs } = readSpec(root, opts.spec);
       const base = resolveBase(root, opts.base ?? config.base);
+      const from = readChange(root, base).from;
+      const before = readJson<State>(root, "state.json");
+      const spec = specPath(root, opts.spec);
+      const landed = before && noteLanding(root, before);
+      sayLanding(landed ?? null);
+      // A new run is not a way round the lock: the same work with an edited spec still needs the user's yes.
+      const edited = before ? noticeSpecEdit(root, before) : false;
+      const swapped = !!before && (isOver(before) ? edited && (before.spec === spec || !fs.existsSync(path.resolve(root, before.spec))) : sha(text) !== before.specHash);
+      if (before?.review && !landed && swapped) {
+        if (!opts.reason?.trim()) { say(`ASK  ${spec} is not the spec that was locked when review started. Show the user what changed. If they agree, start again with --reason "<what they said>".`); return 2; }
+        note(root, { run: before.id, event: "spec-accepted", key: `${sha(text)} ${new Date().toISOString()}`, reason: opts.reason.trim() });
+      }
+      const settled = before && !isOver(before) && !landed ? before.settled : undefined;
+      closeTrees(root);
       for (const f of [...bench(config.judges).map(resultFile), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       const id = `${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}-${sha(`${process.pid}${process.hrtime.bigint()}`).slice(0, 4)}`;
-      writeJson(root, "state.json", { id, active: true, spec: opts.spec, specHash: sha(text), base, skips: {}, holds: [] });
+      writeJson(root, "state.json", { id, active: true, spec, specHash: sha(text), base, from, skips: {}, holds: [], ended: false, settled, old: alreadyIn(root, base) });
       say(`Run ${id} started: ${reqs.length} requirement(s), judged against ${base}.`);
       say(`Limits: ${config.limits.files} files, ${config.limits.lines} lines, ${config.limits.rounds} failed rounds.`);
       return 0;
@@ -204,9 +294,58 @@ const commands: Record<string, Command> = {
       return 0;
     }
     const root = repoRoot();
-    const state = readJson<State>(root, "state.json");
-    if (!state) throw new UsageError("no run: begin with prudence start --spec <file>");
-    if (sub === "end") { writeJson(root, "state.json", { ...state, active: false }); say(`Run ${state.id} ended.`); return 0; }
+    const saved = readJson<State>(root, "state.json");
+    if (sub === "counts") {
+      if (saved) noteLanding(root, saved);
+      const c = counts(root);
+      if (opts.json) { say(JSON.stringify(c, null, 2)); return 0; }
+      say(`Judge interference: ${c.interference} in ${c.reviews} review(s) (${c.interferenceInCheckout} in the checkout, ${c.interferenceInCopy} in a judge's copy)`);
+      say(`Spec edits after review started: ${c.specEditsAfterReview}`);
+      say(`Merges with unreviewed commits: ${c.unreviewedMerges} of ${c.merges} merge(s) seen`);
+      return 0;
+    }
+    if (!saved) throw new UsageError("no run: begin with prudence start --spec <file>");
+    const state = isOver(saved) ? saved : remember(root, saved);
+    if (sub === "end") {
+      noticeSpecEdit(root, state);
+      const landed = noteLanding(root, state);
+      sayLanding(landed);
+      if (!landed && state.settled && movedSince(root, state.settled)) say("Warning: this run ends with commits that no verdict covered.");
+      closeTrees(root);
+      writeJson(root, "state.json", { ...state, active: false, ended: true });
+      say(`Run ${state.id} ended.`);
+      return 0;
+    }
+    if (sub === "review") {
+      if (isOver(state)) throw new UsageError("this run is over: begin another with prudence start");
+      if (noticeSpecEdit(root, state)) { say(`ASK  ${state.spec} changed after the run began. Show the user what changed. If they agree, run accept-spec, then review again.`); return 2; }
+      const config = loadConfig(root);
+      const change = readChange(root, state.base);
+      if (change.empty) throw new UsageError(`nothing to judge: no changes against ${change.base}`);
+      const agents = bench(config.judges).filter((j) => j !== "temperance");
+      // A report left over from an earlier review must not pass for this one.
+      for (const f of ["justice-report.json", "attack-report.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
+      const review = openReview(root, change, agents, fs.readFileSync(path.resolve(root, state.spec), "utf8"), config);
+      writeJson(root, "state.json", { ...state, active: true, review });
+      note(root, { run: state.id, event: "review", key: `${review.id} ${new Date().toISOString()}` });
+      if (opts.json) { say(JSON.stringify({ base: review.from, fingerprint: review.fingerprint, judges: Object.fromEntries(agents.map((j) => [j, { folder: treePath(root, j), spec: lockedSpec(treePath(root, j)) }])) }, null, 2)); return 0; }
+      say(`Review of ${review.fingerprint.slice(0, 12)} is open and ${state.spec} is locked. Give each judge its own folder and this base:`);
+      say(`  base: ${review.from}`);
+      for (const j of agents) say(`  ${j}: ${treePath(root, j)}\n    spec: ${lockedSpec(treePath(root, j))}`);
+      return 0;
+    }
+    if (sub === "accept-spec") {
+      if (isOver(state)) throw new UsageError("this run is over: begin another with prudence start");
+      if (!opts.reason?.trim()) throw new UsageError("accept-spec needs --reason, saying what the user agreed to");
+      if (!noticeSpecEdit(root, state)) throw new UsageError(`${state.spec} has not changed`);
+      const { text, reqs } = readSpec(root, state.spec);
+      closeTrees(root);
+      for (const f of [...bench(loadConfig(root).judges).map(resultFile), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
+      note(root, { run: state.id, event: "spec-accepted", key: `${sha(text)} ${new Date().toISOString()}`, reason: opts.reason.trim() });
+      writeJson(root, "state.json", { ...state, active: true, specHash: sha(text), holds: [], skips: {}, settled: state.settled && { ...state.settled, void: true }, review: state.review && { ...state.review, open: false } });
+      say(`New spec accepted: ${reqs.length} requirement(s). Failed rounds are back to 0 and every judge must run again.`);
+      return 0;
+    }
     if (sub === "skip") {
       const judges = bench(loadConfig(root).judges);
       if (!arg || !judges.includes(arg)) throw new UsageError(`skip one of: ${judges.join(", ")}`);
@@ -220,17 +359,32 @@ const commands: Record<string, Command> = {
     const { config, change } = context(opts);
     const judges = bench(config.judges);
     const results = loadResults(root, judges);
+    const { settled } = state;
     const holds = [...state.holds];
-    const args = { judges, results, skips: state.skips, fingerprint: change.fingerprint, specChanged: specChanged(root, state), maxRounds: config.limits.rounds };
+    const args = { judges, results, skips: state.skips, fingerprint: change.fingerprint, specChanged: noticeSpecEdit(root, state), maxRounds: config.limits.rounds };
     const fresh = judges.flatMap((t) => { const r = results[t]; return r?.fingerprint === change.fingerprint ? [r] : []; });
     // Only a judged failure uses up a round. Forgetting to run a tool does not.
     const judgedFailure = fresh.some((r) => r.findings.some((f) => f.level === "error"));
     if (judgedFailure && !holds.includes(change.fingerprint)) holds.push(change.fingerprint);
-    const { verdict, reasons } = weigh({ ...args, rounds: holds.length });
+    const weighed = weigh({ ...args, rounds: holds.length });
+    const { reasons } = weighed;
+    let { verdict } = weighed;
+    if (settled?.verdict === "ship" && (settled.void || settled.fingerprint !== change.fingerprint)) reasons.unshift("SHIP is cancelled: the change or its spec moved after the last verdict");
+    // The files on disk can match the verdict while the commits do not, for example after a commit that missed a file.
+    const strayed = !!settled && !settled.void && settled.fingerprint === change.fingerprint && movedSince(root, settled);
+    if (strayed) { reasons.unshift("the commits since the last verdict do not hold what was judged; commit exactly that, or review again"); if (verdict === "ship") verdict = "hold"; }
     if (sub === "decide") {
       const rules = fresh.flatMap((r) => r.findings.map((f) => f.rule));
       record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules });
-      writeJson(root, "state.json", { ...state, holds, active: verdict === "hold" });
+      // Copies are kept only while a judge still has to report on this version.
+      const judged = (t: string) => results[t]?.fingerprint === change.fingerprint && !results[t].incomplete;
+      const done = judges.every((t) => judged(t) || state.skips[t]);
+      const partial = !judges.every(judged);
+      // Skipping judges cannot renew a verdict that all of them gave.
+      const renew = done && !strayed && !(partial && settled && !settled.partial);
+      const next: Settled | undefined = renew ? { verdict, fingerprint: change.fingerprint, tree: change.tree, head: git(root, ["rev-parse", "HEAD"]).stdout.trim(), partial } : settled;
+      if (done) closeTrees(root);
+      writeJson(root, "state.json", { ...state, holds, settled: next, active: verdict === "hold", review: state.review && { ...state.review, open: state.review.open && !done } });
     }
     if (opts.json) say(JSON.stringify({ verdict, reasons, base: change.base, fingerprint: change.fingerprint, rounds: holds.length }, null, 2));
     else { say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}  against ${change.base}`); for (const r of reasons) say(`  - ${r}`); }
@@ -246,7 +400,7 @@ const commands: Record<string, Command> = {
     // Judge a branch by the rules it started from, so it cannot loosen its own gate.
     const old = git(root, ["show", `${change.from}:${CONFIG}`], { allowFail: true });
     const config = old.status === 0 ? parseConfig(old.stdout, `${CONFIG} on the base branch`) : loadConfig(root);
-    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...runChecks(root, config.checks)];
+    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...runChecks(root, config.checks), ...unjudged(root, opts.pushed ? pushedCommits(root) : ["HEAD"])];
     if (opts.out) {
       fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });
       fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(toSarif("gate", findings, { fingerprint: change.fingerprint }), null, 2)}\n`);
@@ -257,33 +411,84 @@ const commands: Record<string, Command> = {
   },
 };
 
+function lockedRun(root: string): State | null {
+  try { const s = openRun(root); return s?.review ? s : null; } catch { return null; /* a damaged run must not block work */ }
+}
+
+/** The repository around a folder that may not exist yet. A judge's copy counts as part of the one it came from. */
+function repoAt(dir: string, outer = true): string | null {
+  let at = dir;
+  while (!fs.existsSync(at)) { const up = path.dirname(at); if (up === at) return null; at = up; }
+  try { const root = repoRoot(at); return outer ? root.split(`/${RUN_DIR}/trees/`)[0] ?? root : root; } catch { return null; }
+}
+
+/** Repositories a command may act on: the session's own, and any it names by path. */
+function reposIn(command: string, cwd: string): string[] {
+  const named = (command.match(/"[^"]+"|'[^']+'|[^\s;|&<>"']+/g) ?? []).map((w) => path.resolve(cwd, w.replace(/^["']|["']$/g, ""))).filter((p) => fs.existsSync(p)).slice(0, 12);
+  const dirs = new Set([cwd, ...named.map((p) => (fs.statSync(p).isDirectory() ? p : path.dirname(p)))]);
+  return [...new Set([...dirs].flatMap((d) => repoAt(d) ?? []))];
+}
+
+const WRITES = />|\b(?:sed|perl|ruby)\b[^|;&]*\s-(?:\w*i|-in-place)|\b(?:tee|mv|cp|rm|ln|dd|truncate|patch|ed|ex|install|rsync|curl|wget|unlink)\s|\bgit\b[^|;&]*\s(?:checkout|restore|apply|mv|rm)\b|\bwrite/i;
+/** Shell commands can hide a write in countless ways. This catches the plain ones; the lock itself catches the rest. */
+function touchesSpec(command: string, spec: string | undefined): boolean {
+  if (!spec || !command.includes(path.basename(spec))) return false;
+  const name = path.basename(spec).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Every redirect that does not name the spec is harmless, so drop those before looking for other ways to write.
+  return new RegExp(`>[|>]?\\s*(?:"[^"]*${name}|'[^']*${name}|[^\\s;|&"']*${name})`).test(command) || WRITES.test(command.replace(/>/g, " "));
+}
+
 /** Claude Code hooks. They stay silent unless the repository has opted in with a config or a run. */
-interface HookInput { cwd?: string; stop_hook_active?: boolean; tool_input?: { file_path?: string; notebook_path?: string } }
+interface HookInput { cwd?: string; stop_hook_active?: boolean; tool_input?: { file_path?: string; notebook_path?: string; command?: string } }
 function hook(kind: string | undefined): number {
   let input: HookInput;
   try { input = JSON.parse(fs.readFileSync(0, "utf8")) as HookInput; } catch { return 0; }
-  let root: string;
-  try { root = repoRoot(input.cwd ?? process.cwd()); } catch { return 0; }
+  const cwd = input.cwd ?? process.cwd();
+  const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
+  const command = input.tool_input?.command ?? "";
+  const askUser = (reason: string): void => say(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: reason } }));
+  if (kind === "bash") {
+    if (/\baccept-spec\b|\bprudence\s+start\b[^]*--reason/.test(command)) askUser("prudence: this accepts a changed spec and resets the failed rounds. Allow it only if you agree with the new spec.");
+    else if (WRITES.test(command) && reposIn(command, cwd).some((r) => touchesSpec(command, lockedRun(r)?.spec))) askUser("prudence: this command may change the spec, which is locked because review has started. Changing it resets the review.");
+    return 0;
+  }
+  if (kind === "edit" && file) {
+    // The spec may be kept outside the repository, where only the session's folder leads back to the run.
+    const home = repoAt(cwd), run = home && lockedRun(home);
+    const real = fs.existsSync(path.resolve(cwd, file)) ? fs.realpathSync(path.resolve(cwd, file)) : path.resolve(cwd, file);
+    if (run && path.isAbsolute(run.spec) && (fs.existsSync(run.spec) ? fs.realpathSync(run.spec) : run.spec) === real) { askUser(`prudence: ${run.spec} is locked because review has started. Changing it resets the review.`); return 0; }
+  }
+  // An edit belongs to the repository that holds the file, wherever the session happens to be.
+  const root = repoAt(kind === "edit" && file ? path.dirname(path.resolve(cwd, file)) : cwd);
+  if (!root) return 0;
   if (kind === "edit") {
-    if (!fs.existsSync(path.join(root, CONFIG))) return 0;
-    const target = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
-    if (!target) return 0;
-    const rel = insideRepo(root, path.resolve(input.cwd ?? root, target));
+    const locked = lockedRun(root);
+    if (!locked && !fs.existsSync(path.join(root, CONFIG))) return 0;
+    if (!file) return 0;
+    const target = path.resolve(cwd, file);
+    const rel = insideRepo(root, target);
     let reason: string | null = null;
-    try { if (rel && isProtected(rel, loadConfig(root))) reason = `temperance: ${rel} is protected, so a human should approve this edit.`; }
+    if (locked && locked.spec === (rel ?? target)) reason = `prudence: ${locked.spec} is locked because review has started. Changing it resets the review.`;
+    else try { if (rel && isProtected(rel, loadConfig(root))) reason = `temperance: ${rel} is protected, so a human should approve this edit.`; }
     catch (e) { reason = `temperance: ${errorText(e)}. Fix the config before editing further.`; }
-    if (reason) say(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: reason } }));
+    if (reason) askUser(reason);
     return 0;
   }
   if (kind === "stop") {
     if (input.stop_hook_active) return 0;
     try {
-      const state = readJson<State>(root, "state.json");
-      if (!state?.active) return 0;
+      const saved = openRun(root);
+      if (!saved) return 0;
+      const state = remember(root, saved);
       const change = readChange(root, state.base);
       if (change.empty) return 0;
       const last = readJson<Decision>(root, "decision.json");
-      const reason = last?.fingerprint === change.fingerprint
+      const { settled } = state;
+      const moved = !!settled && (settled.fingerprint !== change.fingerprint || movedSince(root, settled));
+      if (!state.active && !moved) return 0;
+      const reason = settled && !state.active
+        ? `the change moved after prudence said ${settled.verdict.toUpperCase()}, so that verdict no longer stands. Run \`prudence review\` and judge again, or \`prudence end\` if this is other work.`
+        : last?.fingerprint === change.fingerprint
         ? `prudence says hold: ${last.reasons.join("; ")}. Fix it and decide again, or tell the user plainly that the change is on hold.`
         : "prudence has not judged this version of the change. Run the tools and `prudence decide`, or tell the user plainly that it is unjudged.";
       say(JSON.stringify({ decision: "block", reason }));
@@ -304,7 +509,7 @@ function main(): number {
       args: rest, allowPositionals: true,
       options: {
         base: { type: "string" }, spec: { type: "string" }, report: { type: "string" }, attack: { type: "string" }, reason: { type: "string" },
-        out: { type: "string" }, "fail-on": { type: "string" }, sarif: { type: "string", multiple: true }, json: { type: "boolean" }, install: { type: "boolean" }, help: { type: "boolean", short: "h" },
+        out: { type: "string" }, "fail-on": { type: "string" }, sarif: { type: "string", multiple: true }, json: { type: "boolean" }, install: { type: "boolean" }, pushed: { type: "boolean" }, help: { type: "boolean", short: "h" },
       },
   });
   let parsed: ReturnType<typeof parse>;

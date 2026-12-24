@@ -65,7 +65,7 @@ export function runChecks(root: string, checks: Check[]): Finding[] {
 }
 
 /** A reported break counts only if its command fails here, with the output the reporter promised. */
-export function reproduce(root: string, report: unknown): { kept: Finding[]; dropped: string[] } {
+export function reproduce(root: string, report: unknown, restore?: () => void): { kept: Finding[]; dropped: string[] } {
   if (!isObject(report) || !Array.isArray(report.findings)) throw new UsageError('the attack report needs a "findings" list (it may be empty)');
   const kept: Finding[] = [], dropped: string[] = [];
   for (const [i, raw] of report.findings.entries()) {
@@ -78,6 +78,7 @@ export function reproduce(root: string, report: unknown): { kept: Finding[]; dro
     const title = need("title"), run = need("run"), output = need("output");
     const { file, line } = f as { file?: unknown; line?: unknown };
     const r = runShell(root, run, 300);
+    restore?.();
     const couldNotRun = r.status === 126 || r.status === 127;
     const real = r.status !== 0 && !couldNotRun && !r.timedOut && r.output.includes(output.trim());
     if (real) kept.push(finding("fortitude/reproduced", "error", `${title}\nReproduce: ${run}`, typeof file === "string" ? path.posix.normalize(file) : undefined, typeof line === "number" ? line : undefined));
