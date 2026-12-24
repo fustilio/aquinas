@@ -6,7 +6,7 @@ import path from "node:path";
 
 export const RUN_DIR = ".aquinas/run";
 export const CONFIG = ".aquinas/config.json";
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 export class UsageError extends Error {}
 
@@ -27,6 +27,7 @@ export interface Config {
   checks: Check[];
   stations: Partial<Record<Station, string>>;
   judges: CustomJudge[];
+  setup?: string;
 }
 export interface ChangedLine { line: number; text: string }
 export interface ChangedFile {
@@ -51,9 +52,9 @@ export const DEFAULTS: Config = {
   judges: [],
 };
 
-interface GitOptions { env?: Record<string, string>; allowFail?: boolean }
+interface GitOptions { env?: Record<string, string>; allowFail?: boolean; input?: string }
 export function git(root: string, args: string[], opts: GitOptions = {}): SpawnSyncReturns<string> {
-  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 512 * 1024 * 1024, env: { ...process.env, ...opts.env } });
+  const r = spawnSync("git", args, { cwd: root, encoding: "utf8", input: opts.input, maxBuffer: 512 * 1024 * 1024, env: { ...process.env, ...opts.env } });
   if (r.error) throw new UsageError(`could not run git: ${r.error.message}`);
   if (r.status !== 0 && !opts.allowFail) {
     throw new UsageError(`git ${args[0]} failed: ${(r.stderr || "").trim()}`);
@@ -72,9 +73,10 @@ export function parseConfig(text: string, where = CONFIG): Config {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new UsageError(`${where} is not valid JSON: ${errorText(e)}`); }
   if (!isObject(raw)) throw new UsageError(`${where} must be an object`);
-  const known = new Set(["base", "limits", "protect", "uncounted", "checks", "stations", "judges", "$schema"]);
+  const known = new Set(["base", "limits", "protect", "uncounted", "checks", "stations", "judges", "setup", "$schema"]);
   for (const k of Object.keys(raw)) if (!known.has(k)) throw new UsageError(`${where}: unknown key "${k}"`);
   if (raw.base !== undefined && typeof raw.base !== "string") throw new UsageError(`${where}: "base" must be a string`);
+  if (raw.setup !== undefined && (typeof raw.setup !== "string" || !raw.setup.trim())) throw new UsageError(`${where}: "setup" must be a command`);
   if (raw.limits !== undefined && !isObject(raw.limits)) throw new UsageError(`${where}: "limits" must be an object`);
   const limits = { ...DEFAULTS.limits, ...raw.limits };
   for (const [k, v] of Object.entries(limits)) {
@@ -111,7 +113,7 @@ export function parseConfig(text: string, where = CONFIG): Config {
     if (["prudence", "justice", "fortitude", "temperance"].includes(j.name) || judges.some((o) => o.name === j.name)) throw new UsageError(`${where}: judge name "${j.name}" is already taken`);
     judges.push({ name: j.name, use: j.use.trim() });
   }
-  return { base: raw.base, limits, protect: patterns("protect"), uncounted: patterns("uncounted"), checks, stations, judges };
+  return { base: raw.base, limits, protect: patterns("protect"), uncounted: patterns("uncounted"), checks, stations, judges, setup: raw.setup };
 }
 
 export function loadConfig(root: string): Config {
@@ -133,12 +135,10 @@ export function resolveBase(root: string, wanted?: string): string {
   throw new UsageError("could not find a base branch; pass --base <ref>");
 }
 
-/** The change under judgement: merge base to working tree, untracked files included. */
-export function readChange(root: string, baseRef?: string): Change {
-  const base = resolveBase(root, baseRef);
-  const mb = git(root, ["merge-base", base, "HEAD"], { allowFail: true });
-  if (mb.status !== 0) throw new UsageError(`no common history between ${base} and HEAD`);
-  const from = mb.stdout.trim();
+export const isAncestor = (root: string, a: string, b: string): boolean => git(root, ["merge-base", "--is-ancestor", a, b], { allowFail: true }).status === 0;
+
+/** The working tree as a Git tree, untracked files included, without touching the real index. */
+export function snapshot(root: string): string {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "aquinas-"));
   try {
     const env = { GIT_INDEX_FILE: path.join(tmp, "index") };
@@ -146,14 +146,26 @@ export function readChange(root: string, baseRef?: string): Change {
     // Git refuses an exclude pathspec that names an ignored folder, so add everything and then undo the run folder.
     git(root, ["add", "-A", "--", "."], { env });
     git(root, ["reset", "-q", "HEAD", "--", RUN_DIR], { env });
-    const tree = git(root, ["write-tree"], { env }).stdout.trim();
-    const flags = ["-c", "core.quotepath=off", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--src-prefix=a/", "--dst-prefix=b/", from, tree];
-    const full = git(root, [...flags.slice(0, -2), "--binary", "--full-index", from, tree]).stdout;
-    const patch = git(root, [...flags.slice(0, -2), "-U0", from, tree]).stdout;
-    return { base, from, tree, fingerprint: sha(full), empty: full.length === 0, files: parsePatch(patch) };
+    return git(root, ["write-tree"], { env }).stdout.trim();
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+/** The change under judgement: merge base to working tree, untracked files included. */
+export function readChange(root: string, baseRef?: string): Change {
+  const base = resolveBase(root, baseRef);
+  const mb = git(root, ["merge-base", base, "HEAD"], { allowFail: true });
+  if (mb.status !== 0) throw new UsageError(`no common history between ${base} and HEAD`);
+  return compare(root, base, mb.stdout.trim(), snapshot(root));
+}
+
+export function compare(root: string, base: string, from: string, tree: string): Change {
+  const diff = ["-c", "core.quotepath=off", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--src-prefix=a/", "--dst-prefix=b/"];
+  const full = git(root, [...diff, "--binary", "--full-index", from, tree]).stdout;
+  const patch = git(root, [...diff, "-U0", from, tree]).stdout;
+  // The tree counts too: merging the base into the branch gives code that no judge has seen, even if the diff looks the same.
+  return { base, from, tree, fingerprint: sha(`${tree}\n${full}`), empty: full.length === 0, files: parsePatch(patch) };
 }
 
 export const sha = (s: string): string => createHash("sha256").update(s).digest("hex");
@@ -240,10 +252,10 @@ export function insideRepo(root: string, file: string): string | null {
 }
 
 export interface ShellResult { status: number | null; timedOut: boolean; output: string }
-export function runShell(root: string, command: string, timeoutSec = 600): ShellResult {
+export function runShell(root: string, command: string, timeoutSec = 600, env: Record<string, string> = {}): ShellResult {
   const options: SpawnSyncOptionsWithStringEncoding = {
     cwd: root, shell: true, encoding: "utf8", timeout: timeoutSec * 1000, maxBuffer: 64 * 1024 * 1024,
-    env: { ...process.env, CI: process.env.CI ?? "1" },
+    env: { ...process.env, CI: process.env.CI ?? "1", ...env },
   };
   const r = spawnSync(command, options);
   return { status: r.status, timedOut: (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT", output: `${r.stdout ?? ""}${r.stderr ?? ""}` };

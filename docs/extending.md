@@ -44,6 +44,18 @@ Once listed, a judge must run on every change. If it has not, or if the change w
 
 **Judge or check?** If a command can decide, put it under `checks`, where the pre-push gate runs it too. Use a judge when the decision needs a model or a tool that writes SARIF.
 
+Each judge you add gets its own folder from `prudence review`, like the built-in ones.
+
+## Setup
+
+Judges work in copies of the change under `.aquinas/run/trees/`, and your `checks` run in one more that no judge can touch. The checks are the ones configured when the review opened. Node finds packages installed in the repository root from there, and packages of an npm-style workspace are linked to the copy's own source. Other tools that link back to the checkout, such as an editable Python install, need `setup`, or they will test the author's files. If your project needs more, such as a virtual environment, packages installed per workspace or an ignored `.env` file, say how to prepare a copy:
+
+```json
+{ "setup": "pnpm install --offline && cp \"$AQUINAS_ROOT/.env.test\" ." }
+```
+
+It runs once in each copy. `AQUINAS_ROOT` is the repository it was made from. It must not change any file that Git tracks.
+
 ## Credentials
 
 Aquinas never asks for an API key and has nowhere to put one. Your skills use whatever sign-in your agent or command line already has. Do not write secrets in the config, because it is committed.

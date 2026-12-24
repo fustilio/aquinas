@@ -11,7 +11,7 @@ For Aquinas, the chief act of fortitude is endurance, not attack: standing firm 
 
 `aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.ts"`. If that path was not filled in, use `../../scripts/aquinas.ts` relative to this file.
 
-1. Spawn a fresh `fortitude-adversary` subagent (`aquinas:fortitude-adversary` in Claude Code). Give it the spec path if there is one, the base branch and the path to write its report. Do not tell it which parts you are unsure of or sure of.
+1. Spawn a fresh `fortitude-adversary` subagent (`aquinas:fortitude-adversary` in Claude Code). During a run, `prudence review` has printed its folder, spec and base: give it exactly those. Otherwise give it the repository, the base branch and the spec path if there is one. Add the full path to write its report, in `.aquinas/run/` of the repository. Do not tell it which parts you are unsure of or sure of.
 2. Run any scanners the project already uses and save their output as SARIF, for example `semgrep scan --sarif --output .aquinas/run/semgrep.sarif`. Do not install new ones.
 3. Run `aquinas fortitude --attack .aquinas/run/attack-report.json`, adding `--sarif <file>` for each scanner.
 

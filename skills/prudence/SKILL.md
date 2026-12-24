@@ -44,11 +44,14 @@ Do not edit the spec to match what you built. If a requirement turns out to be w
 Judge the finished change, not a draft: every verdict is tied to the exact diff, and any later edit makes it stale.
 
 1. `aquinas temperance`
-2. The **justice** skill, using a fresh `justice-judge` subagent.
-3. The **fortitude** skill, using a fresh `fortitude-adversary` subagent.
-4. Each extra judge listed by `aquinas stations`, run as its entry says. Save its SARIF in `.aquinas/run/`, then record it with `aquinas judge <name> --sarif <file>`.
+2. `aquinas prudence review`. It locks the spec and prints a pinned base and a separate folder for each judge. Run it again after every fix.
+3. The **justice** skill, using a fresh `justice-judge` subagent.
+4. The **fortitude** skill, using a fresh `fortitude-adversary` subagent.
+5. Each extra judge listed by `aquinas stations`, run in its own folder as its entry says. Save its SARIF in `.aquinas/run/`, then record it with `aquinas judge <name> --sarif <file>`.
 
-Run the subagents in parallel. Give each one the spec path and the base branch, and nothing about how you built the change or why you think it works. If this host has no subagents, do each pass yourself from the diff and tell the user that the review was not independent.
+Run the subagents in parallel. Give each one the folder, spec and base that `review` printed, and nothing about how you built the change or why you think it works. If this host has no subagents, do each pass yourself from the diff and tell the user that the review was not independent.
+
+The spec is locked from here. If it has to change, stop and show the user the difference. Only when they agree, run `aquinas prudence accept-spec --reason "<what they said>"`. That resets the failed rounds, and every judge starts again.
 
 Leave a tool out only when it has nothing to examine: `aquinas prudence skip <tool> --reason "<why>"`. A skip is recorded and rules out `SHIP`.
 
@@ -62,11 +65,13 @@ Run `aquinas prudence decide` and do what it says.
 | `HOLD` | Fix the cause and judge again. Never weaken a test, a check or the config to clear a finding. |
 | `ASK` | Stop. Give the user each question, your recommendation and what happens either way. |
 
+The verdict covers exactly the files that were judged. **Any later commit cancels it, however small, including a fix the user asked for after an `ASK`.** Go back to step 3. Immediately before you push, merge or hand over, run `aquinas prudence status` and continue only on `SHIP`; if a pull request is being merged, its head must be your `HEAD`. After the merge, run `git fetch` and `aquinas prudence end`.
+
 After a set number of failed rounds, `HOLD` becomes `ASK`. More attempts are not the answer by then.
 
 ## 5. Form the habit
 
-Run `aquinas prudence habits`. If a finding has recurred across runs, propose the strongest fix that would stop it:
+Run `aquinas prudence habits` and `aquinas prudence counts`. Report any count above zero. If a finding has recurred across runs, propose the strongest fix that would stop it:
 
 1. Structure: leave only one way to do it.
 2. A type, lint rule or CI check whose message names the fix.

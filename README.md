@@ -24,7 +24,7 @@ claude plugin marketplace add fustilio/aquinas
 claude plugin install aquinas@aquinas
 ```
 
-**Cursor.** The repository includes a Cursor plugin manifest, but it has not been tested in Cursor yet. The two hooks run only in Claude Code.
+**Cursor.** The repository includes a Cursor plugin manifest, but it has not been tested in Cursor yet. The hooks run only in Claude Code.
 
 **Other agents.** Clone the whole repository and point your agent at `skills/`. The skills share the script in `scripts/`, so copying one skill folder on its own will not work.
 
@@ -61,12 +61,14 @@ HOLD  bf6177bc8f03  round 1 of 3  against origin/main
 
 - **The author does not judge.** `justice` and `fortitude` run as fresh subagents that never hear the author's reasoning.
 - **Claims are checked.** A script opens each quoted file and reruns each command. A requirement without proof fails, and a break that does not reproduce is dropped.
-- **Verdicts expire.** Each one is tied to the exact diff. Change a line and it is stale.
+- **Each judge has its own copy.** `prudence review` gives every judge a separate Git worktree of the pinned change, so nothing moves while it works.
+- **The spec is locked.** Once review starts, changing the spec needs your yes, resets the rounds and discards earlier results.
+- **Verdicts expire.** Each one is tied to the exact files. Any later commit cancels `SHIP`, and the pre-push gate stops it.
 - **Errors hold and doubts go to a human.** A removed test might be right, so it is a question, not a failure.
 - **Fixing has a limit.** After three failed rounds, `prudence` stops and asks.
-- **Mistakes are remembered.** `prudence habits` lists findings that recur across runs, so you can turn each into a type, lint rule or test.
+- **Mistakes are remembered.** `prudence habits` lists findings that recur across runs, so you can turn each into a type, lint rule or test. `prudence counts` shows how often the guards above caught something.
 
-In Claude Code, two hooks add force. One asks you before the agent edits a protected path. The other stops the agent, once, from finishing a run that has not been judged. Both stay silent in repositories that do not use Aquinas.
+In Claude Code, three hooks add force. Two ask you before the agent edits a protected path or a locked spec, or accepts a changed spec. The third stops the agent, once, from finishing with a change that has not been judged. All stay silent in repositories that do not use Aquinas.
 
 ## Configure
 
@@ -122,13 +124,14 @@ An agent can ignore a skill. To check every push, whoever makes it, install the 
 node /path/to/aquinas/scripts/aquinas.ts gate --install
 ```
 
-It adds a Git pre-push hook that runs `temperance`, the gate checks in `fortitude`, and your configured `checks`. It uses the config the branch started from, so a branch cannot loosen its own rules. Failing checks stop the push; questions are only shown. If you already have a pre-push hook, it leaves yours alone and prints the line to add.
+It adds a Git pre-push hook that runs `temperance`, the gate checks in `fortitude`, and your configured `checks`. It also stops commits made after the last verdict. It uses the config the branch started from, so a branch cannot loosen its own rules. Failing checks stop the push; questions are only shown. If you already have a pre-push hook, it leaves yours alone and prints the line to add.
 
 Everything runs on your machine, with no hosted CI, credits or model calls. If you do have CI, run `aquinas gate --base <branch>` there too.
 
 ## Limits
 
-- **Local gates rely on cooperation.** An agent with a shell could forge a report or edit a file without the hook seeing. The pre-push gate is harder to miss, but `git push --no-verify` skips it. Only a check on a machine the agent does not control is certain.
+- **Local gates rely on cooperation.** An agent with a shell could forge a report, edit a file without the hook seeing or merge on GitHub without pushing. Outside Claude Code, nothing makes `accept-spec` wait for you. The pre-push gate is harder to miss, but `git push --no-verify` skips it. Only a check on a machine the agent does not control is certain.
+- **Some late changes are still missed.** The gate does not notice a fix amended into the judged commit when you push it from another branch, or any late commit when you work directly on a local base branch with no remote. A merge is not counted if the judged work and a later fix went into one commit. A spec edited in one run is accepted again after an unrelated run in between.
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.

@@ -1,13 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fromSarif, readJson, RUN_DIR, sha, writeJson, type CustomJudge, type Finding, type Judge, type SarifLog } from "./lib.ts";
+import { fromSarif, git, readJson, RUN_DIR, sha, writeJson, type CustomJudge, type Finding, type Judge, type SarifLog } from "./lib.ts";
+import type { Review } from "./review.ts";
 
 export type Verdict = "ship" | "hold" | "ask";
 export interface Result { fingerprint?: string; incomplete?: string; findings: Pick<Finding, "level" | "rule">[] }
 export type Results = Partial<Record<string, Result>>;
 export type Skips = Partial<Record<string, string>>;
-export interface State { id: string; active: boolean; spec: string; specHash: string; base: string; skips: Skips; holds: string[] }
+export interface State { id: string; active: boolean; spec: string; specHash: string; base: string; skips: Skips; holds: string[]; ended?: boolean; from?: string; review?: Review; tip?: string; branch?: string; settled?: Settled; old?: string }
+/** The last verdict that every judge contributed to. Deciding again without judging does not replace it. */
+export interface Settled { verdict: Verdict; fingerprint: string; tree: string; head: string; partial?: boolean; void?: boolean }
 export interface Decision { run: string; at: string; verdict: Verdict; fingerprint: string; reasons: string[]; rules: string[] }
+/** Something a guard caught. "key" names the incident, so seeing it twice does not count it twice. */
+export interface Incident { run: string; event: "review" | "interference" | "spec-edited" | "spec-restored" | "spec-accepted" | "merged"; key: string; at?: string; judge?: string; where?: "checkout" | "copy"; reason?: string; unreviewed?: number }
 interface Scales { judges: readonly string[]; results: Results; skips: Skips; fingerprint: string; specChanged: boolean; rounds: number; maxRounds: number }
 
 export const JUDGES: readonly Judge[] = ["temperance", "justice", "fortitude"];
@@ -33,7 +38,7 @@ export function weigh({ judges, results, skips, fingerprint, specChanged, rounds
     if (errors) { hold = true; reasons.push(`${tool}: ${errors} failure(s)`); }
     if (warnings) { ask = true; reasons.push(`${tool}: ${warnings} question(s) for a human`); }
   }
-  if (specChanged) { ask = true; reasons.push("the spec changed after the run began, so a human should confirm the new one"); }
+  if (specChanged) { ask = true; reasons.push("the spec changed after the run began; if the user agrees to the new one, run accept-spec and review again"); }
   if (hold && rounds >= maxRounds) { ask = true; hold = false; reasons.push(`${rounds} rounds have failed; stop fixing and ask a human`); }
   return { verdict: hold ? "hold" : ask ? "ask" : "ship", reasons };
 }
@@ -61,13 +66,26 @@ export function record(root: string, entry: Decision): void {
   fs.appendFileSync(path.join(root, RUN_DIR, LEDGER), `${JSON.stringify(entry)}\n`);
 }
 
+export function ledger(root: string): (Decision | Incident)[] {
+  const p = path.join(root, RUN_DIR, LEDGER);
+  return fs.existsSync(p) ? fs.readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Decision | Incident) : [];
+}
+
+export function note(root: string, incident: Incident): void {
+  if (ledger(root).some((e) => "event" in e && e.run === incident.run && e.event === incident.event && e.key === incident.key)) return;
+  fs.appendFileSync(path.join(root, RUN_DIR, LEDGER), `${JSON.stringify({ ...incident, at: new Date().toISOString() })}\n`);
+}
+
+const rev = (root: string, what: string): string => git(root, ["rev-parse", what]).stdout.trim();
+export const treeOf = (root: string, commit: string): string => rev(root, `${commit}^{tree}`);
+/** Commits since the verdict that hold something else. Committing exactly what was judged is not one of them. */
+export const movedSince = (root: string, s: Settled): boolean => treeOf(root, "HEAD") !== s.tree && rev(root, "HEAD") !== s.head;
+
 /** A mistake seen in two separate runs is a habit worth breaking with a check. */
 export function habits(root: string): { rule: string; runs: number }[] {
-  const p = path.join(root, RUN_DIR, LEDGER);
-  if (!fs.existsSync(p)) return [];
   const runs = new Map<string, Set<string>>();
-  for (const line of fs.readFileSync(p, "utf8").split("\n").filter(Boolean)) {
-    const e = JSON.parse(line) as Decision;
+  for (const e of ledger(root)) {
+    if ("event" in e) continue;
     for (const rule of new Set(e.rules)) runs.set(rule, (runs.get(rule) ?? new Set<string>()).add(e.run));
   }
   return [...runs].map(([rule, set]) => ({ rule, runs: set.size })).filter((h) => h.runs > 1).sort((a, b) => b.runs - a.runs || a.rule.localeCompare(b.rule));
