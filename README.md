@@ -124,14 +124,16 @@ An agent can ignore a skill. To check every push, whoever makes it, install the 
 node /path/to/aquinas/scripts/aquinas.ts gate --install
 ```
 
-It adds a Git pre-push hook that runs `temperance`, the gate checks in `fortitude`, and your configured `checks`. It also stops commits made after the last verdict. It uses the config the branch started from, so a branch cannot loosen its own rules. Failing checks stop the push; questions are only shown. If you already have a pre-push hook, it leaves yours alone and prints the line to add.
+It adds a Git pre-push hook that runs `temperance`, the gate checks in `fortitude`, and your configured `checks`. It also stops commits made after the last verdict. It uses the config the branch started from, so a branch cannot loosen its own rules. Failing checks stop the push; questions are only shown. If you already have a hook, it leaves yours alone and prints the line to add.
+
+The same command adds `commit-msg`, `prepare-commit-msg` and `applypatch-msg` hooks. During a run, they add a line such as `Aquinas-Run: 20260101T000000Z-1a2b` to each commit message. The gate and `prudence counts` use that label to recognise a run's commits after an amend, a rebase or a squash merge. **Everything you commit in a checkout while a run is open counts as that run's work**, so end the run first, or use another worktree, for anything unrelated.
 
 Everything runs on your machine, with no hosted CI, credits or model calls. If you do have CI, run `aquinas gate --base <branch>` there too.
 
 ## Limits
 
 - **Local gates rely on cooperation.** An agent with a shell could forge a report, edit a file without the hook seeing or merge on GitHub without pushing. Outside Claude Code, nothing makes `accept-spec` wait for you. The pre-push gate is harder to miss, but `git push --no-verify` skips it. Only a check on a machine the agent does not control is certain.
-- **Some late changes are still missed.** The gate does not notice a fix amended into the judged commit when you push it from another branch, or any late commit when you work directly on a local base branch with no remote. A merge is not counted if the judged work and a later fix went into one commit. A spec edited in one run is accepted again after an unrelated run in between.
+- **Some late changes are still missed.** A merge is not seen if its commits lost their label, for example in a squash merge that dropped the commit messages; `prudence counts` shows how many finished runs have no merge seen. Git keeps no record of which commits a rebase or fast-forward landed together, so an unlabelled commit that lands that way is not noticed. A spec edited in one run is accepted again after an unrelated run in between.
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.

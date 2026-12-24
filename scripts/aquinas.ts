@@ -4,14 +4,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  compare, CONFIG, DEFAULTS, errorText, finding, fromSarif, git, insideRepo, isAncestor, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, snapshot, STATIONS, toSarif, UsageError, VERSION, writeJson,
+  compare, CONFIG, DEFAULTS, errorText, finding, fromSarif, git, insideRepo, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, snapshot, STATIONS, toSarif, UsageError, VERSION, writeJson,
   type Change, type Check, type Finding, type Loose,
 } from "./lib.ts";
 import { isProtected, temperance } from "./temperance.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
 import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
-import { alreadyIn, CHECKS, closeTrees, counts, isOurs, judgeTree, landing, lockedSpec, noteLanding, openReview, remember, restoreTree, treePath } from "./review.ts";
+import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, noteMerge, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
 
@@ -30,7 +30,7 @@ const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
   aquinas judge <name> --sarif <file>            record the result of a judge you added
   aquinas stations                               the tools this repository plugs in
   aquinas gate [--base <ref>] [--out <file>] [--fail-on error|warning]
-  aquinas gate --install                         run the gate before every git push
+  aquinas gate --install                         run the gate before every git push, and label a run's commits
 
 Options: --base <ref>, --json
 Exit codes: 0 pass or ship, 1 hold, 2 ask a human, 3 could not run`;
@@ -75,9 +75,9 @@ function bar(judge: string, opts: Options) {
   noticeSpecEdit(root, state);
   const at = judgeTree(root, state, judge, readChange(root, state.base).fingerprint);
   if (!state.review) throw new UsageError('no review is open: run "prudence review" first');
-  const { base, from, tree, pin, checks } = state.review;
+  const { base, from, tree, checks } = state.review;
   // The checks were fixed when the review opened, so editing the config meanwhile cannot drop one.
-  return { root, config: { ...config, checks }, state, change: compare(root, base, from, tree), at, restore: () => restoreTree(at, pin) };
+  return { root, config: { ...config, checks }, state, change: compare(root, base, from, tree), at, restore: () => restoreTree(root, state, judge) };
 }
 
 const isOver = (s: State): boolean => s.ended ?? !s.active;
@@ -108,53 +108,67 @@ function publish(root: string, tool: string, findings: Finding[], change: Change
   if (opts.json) say(JSON.stringify(doc, null, 2));
 }
 
+/** The label lets the gate and the counts recognise a run's commits. Failing to add it must never cost anyone a commit. */
+const LABEL_HOOK = { name: "commit-msg", args: 'label "$1"', done: "Commits made during a run now carry its label", ifMoved: "exit 0", after: "|| true" };
+/** "git cherry-pick", "git revert" and "git am" skip commit-msg, so they are caught by these. */
+const PICK_HOOK = { ...LABEL_HOOK, name: "prepare-commit-msg", args: 'label "$1" "${2:-none}"' };
+const MAIL_HOOK = { ...LABEL_HOOK, name: "applypatch-msg", args: 'label "$1" mail' };
+const GATE_HOOK = { name: "pre-push", args: "gate --pushed", done: "The gate now runs before every push from this clone", ifMoved: "exit 1", after: "|| exit 1" };
+type Hook = typeof LABEL_HOOK;
+const hookFile = (root: string, name: string): string => path.resolve(root, git(root, ["rev-parse", "--git-path", `hooks/${name}`]).stdout.trim());
+const labelled = (root: string): boolean => { const f = hookFile(root, LABEL_HOOK.name); return fs.existsSync(f) && /aquinas\.ts'? label /.test(fs.readFileSync(f, "utf8")); };
+
 /** Never overwrites a hook: teams often have one already, so they get the line to add instead. */
-function installGate(root: string): number {
-  const file = path.resolve(root, git(root, ["rev-parse", "--git-path", "hooks/pre-push"]).stdout.trim());
+function installHook(root: string, hook: Hook): string | null {
+  const file = hookFile(root, hook.name);
   const script = fileURLToPath(import.meta.url).replace(/'/g, "'\\''");
-  const line = `node '${script}' gate --pushed`;
+  const line = `node '${script}' ${hook.args}`;
   if (fs.existsSync(file)) {
-    if (fs.readFileSync(file, "utf8").includes(line)) { say("The gate is already installed."); return 0; }
-    // A hook this tool wrote earlier is ours to update.
-    if (!/^#!\/bin\/sh\n# Installed by aquinas\./.test(fs.readFileSync(file, "utf8"))) throw new UsageError(`a pre-push hook already exists at ${file}. Add this line to it:\n  ${line} || exit 1`);
+    const text = fs.readFileSync(file, "utf8");
+    if (text.includes(line)) { say(`The ${hook.name} hook is already installed.`); return null; }
+    // A hook this tool wrote earlier is ours to update, unless someone has added to it.
+    if (!/^#!\/bin\/sh\n# Installed by aquinas\..*\nif \[ ! -f '.*' \]; then\n  echo "aquinas has moved\..*\n  exit [01]\nfi\nnode '.*' (?:gate|label) .*\n$/.test(text)) return `a ${hook.name} hook already exists at ${file}. Add this line to it:\n  ${line} ${hook.after}`;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `#!/bin/sh
-# Installed by aquinas. Delete this file to remove the gate.
+# Installed by aquinas. Delete this file to remove it.
 if [ ! -f '${script}' ]; then
   echo "aquinas has moved. Run 'aquinas gate --install' again after deleting this hook: $0" >&2
-  exit 1
+  ${hook.ifMoved}
 fi
-${line}
+${line} ${hook.after}
 `, { mode: 0o755 });
-  say(`The gate now runs before every push from this clone: ${file}`);
+  say(`${hook.done}: ${file}`);
+  return null;
+}
+
+function installGate(root: string): number {
+  const problems = [LABEL_HOOK, PICK_HOOK, MAIL_HOOK, GATE_HOOK].flatMap((h) => installHook(root, h) ?? []);
+  if (problems.length) throw new UsageError(problems.join("\n"));
   return 0;
 }
 
-function sayLanding(l: ReturnType<typeof landing>): void {
-  if (l?.unreviewed) say(`Warning: this work was merged with ${l.unreviewed} commit(s) that no verdict covered.`);
+function sayLandings(found: { unreviewed: number }): void {
+  if (found.unreviewed) say(`Warning: ${found.unreviewed} run(s) merged with something that no verdict covered.`);
 }
 
 /** Git hands a pre-push hook one line for each ref: local name, local commit, remote name, remote commit. */
 function pushedCommits(root: string): string[] {
   const lines = fs.readFileSync(0, "utf8").split("\n").filter(Boolean);
   // Another hook, such as the one from git-lfs, may have read the list first. Then judge what is checked out.
-  if (!lines.length) return ["HEAD"];
+  if (!lines.length) return [git(root, ["rev-parse", "HEAD"]).stdout.trim()];
   return lines.flatMap((l) => l.split(" ")[1] ?? []).filter((c) => /[1-9a-f]/.test(c)).map((c) => git(root, ["rev-parse", `${c}^{commit}`]).stdout.trim());
 }
-const merged = (root: string, commit: string, base: string): boolean => {
-  try { return isAncestor(root, commit, resolveBase(root, base)); } catch { return false; }
-};
 
 /** A settled verdict covers only what was judged, so later commits need a new one before they leave this machine. */
 function unjudged(root: string, commits: string[]): Finding[] {
-  const saved = openRun(root);
-  if (!saved) return [];
-  const state = remember(root, saved);
-  const { settled } = state;
-  if (!settled) return [];
+  const state = openRun(root);
+  const settled = state?.settled;
+  if (!state || !settled) return [];
   const head = git(root, ["rev-parse", "HEAD"]).stdout.trim();
-  const pending = commits.filter((c) => (c === "HEAD" || c === head || isOurs(root, state, c)) && !merged(root, c, state.base));
+  // Without labels, the checked-out commit is the only clue to the run's work.
+  const ours = (c: string) => c === "HEAD" || (c === head && !labelled(root)) || holdsRun(root, state, c);
+  const pending = commits.filter((c) => ours(c) && !isPublished(root, c, state.base));
   if (!pending.length) return [];
   if (!settled.void && pending.every((c) => treeOf(root, c) === settled.tree)) return settled.verdict === "hold" ? [finding("prudence/held", "warning", "The last verdict on these commits was HOLD.")] : [];
   return [finding("prudence/unjudged-commits", settled.verdict === "hold" ? "warning" : "error", `The commits here are not what the last verdict (${settled.verdict.toUpperCase()}) covered, so it does not stand for them. Run prudence review and judge again, or prudence end if this is other work.`)];
@@ -222,7 +236,7 @@ const commands: Record<string, Command> = {
     const room = state ? judgeTree(root, state, CHECKS, change.fingerprint) : at;
     findings.push(...runChecks(room, config.checks));
     const altered = snapshot(room) !== change.tree;
-    if (state?.review) restoreTree(room, state.review.pin);
+    if (state) restoreTree(root, state, CHECKS);
     if (altered) {
       throw new UsageError("running the checks changed files in the repository, so no verdict would hold. Ignore their output in .gitignore, or stop them writing it");
     }
@@ -268,8 +282,9 @@ const commands: Record<string, Command> = {
       const from = readChange(root, base).from;
       const before = readJson<State>(root, "state.json");
       const spec = specPath(root, opts.spec);
-      const landed = before && noteLanding(root, before);
-      sayLanding(landed ?? null);
+      const found = before ? noteLandings(root, before) : { merged: false, unreviewed: 0 };
+      const landed = found.merged;
+      sayLandings(found);
       // A new run is not a way round the lock: the same work with an edited spec still needs the user's yes.
       const edited = before ? noticeSpecEdit(root, before) : false;
       const swapped = !!before && (isOver(before) ? edited && (before.spec === spec || !fs.existsSync(path.resolve(root, before.spec))) : sha(text) !== before.specHash);
@@ -277,11 +292,19 @@ const commands: Record<string, Command> = {
         if (!opts.reason?.trim()) { say(`ASK  ${spec} is not the spec that was locked when review started. Show the user what changed. If they agree, start again with --reason "<what they said>".`); return 2; }
         note(root, { run: before.id, event: "spec-accepted", key: `${sha(text)} ${new Date().toISOString()}`, reason: opts.reason.trim() });
       }
-      const settled = before && !isOver(before) && !landed ? before.settled : undefined;
+      // Starting again on unfinished work takes over its verdict and its commits. Otherwise the earlier run is kept, to spot its merge later.
+      const carry = before && !isOver(before) && !landed ? before : undefined;
+      const settled = carry?.settled;
+      // Work that already had its SHIP is a run of its own, even if nobody ended it. The gate still watches its commits.
+      const done = carry?.settled?.verdict === "ship" && !carry.settled.void;
+      const past = [...(before?.past ?? []), ...(before && (!carry || done) ? track(before) : [])];
+      const guards = carry && [...(carry.guards ?? []), ...(done ? [carry.id] : [])];
+      if (before && !isOver(before) && (!carry || done)) note(root, { run: before.id, event: "ended", key: before.id });
       closeTrees(root);
       for (const f of [...bench(config.judges).map(resultFile), "decision.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       const id = `${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}-${sha(`${process.pid}${process.hrtime.bigint()}`).slice(0, 4)}`;
-      writeJson(root, "state.json", { id, active: true, spec, specHash: sha(text), base, from, skips: {}, holds: [], ended: false, settled, old: alreadyIn(root, base) });
+      writeJson(root, "state.json", { id, active: true, spec, specHash: sha(text), base, from, skips: {}, holds: [], ended: false, settled, labels: [...((!done && carry?.labels) || []), id], commits: done ? [] : carry?.commits, judged: done ? [] : carry?.judged, past, guards });
+      if (!labelled(root)) say("Commits will not be labelled, so merges of this run may not be recognised. Install the hooks with: aquinas gate --install");
       say(`Run ${id} started: ${reqs.length} requirement(s), judged against ${base}.`);
       say(`Limits: ${config.limits.files} files, ${config.limits.lines} lines, ${config.limits.rounds} failed rounds.`);
       return 0;
@@ -296,21 +319,23 @@ const commands: Record<string, Command> = {
     const root = repoRoot();
     const saved = readJson<State>(root, "state.json");
     if (sub === "counts") {
-      if (saved) noteLanding(root, saved);
+      if (saved) noteLandings(root, saved);
       const c = counts(root);
       if (opts.json) { say(JSON.stringify(c, null, 2)); return 0; }
       say(`Judge interference: ${c.interference} in ${c.reviews} review(s) (${c.interferenceInCheckout} in the checkout, ${c.interferenceInCopy} in a judge's copy)`);
       say(`Spec edits after review started: ${c.specEditsAfterReview}`);
-      say(`Merges with unreviewed commits: ${c.unreviewedMerges} of ${c.merges} merge(s) seen`);
+      say(`Runs merged with unreviewed work: ${c.unreviewedMerges} of ${c.merges} seen merged`);
+      say(`Finished runs with no merge seen: ${c.runsWithNoMergeSeen}`);
       return 0;
     }
     if (!saved) throw new UsageError("no run: begin with prudence start --spec <file>");
-    const state = isOver(saved) ? saved : remember(root, saved);
+    const state = saved;
     if (sub === "end") {
       noticeSpecEdit(root, state);
-      const landed = noteLanding(root, state);
-      sayLanding(landed);
-      if (!landed && state.settled && movedSince(root, state.settled)) say("Warning: this run ends with commits that no verdict covered.");
+      const found = noteLandings(root, state);
+      sayLandings(found);
+      note(root, { run: state.id, event: "ended", key: state.id });
+      if (!found.merged && state.settled && movedSince(root, state.settled)) say("Warning: this run ends with commits that no verdict covered.");
       closeTrees(root);
       writeJson(root, "state.json", { ...state, active: false, ended: true });
       say(`Run ${state.id} ended.`);
@@ -326,7 +351,7 @@ const commands: Record<string, Command> = {
       // A report left over from an earlier review must not pass for this one.
       for (const f of ["justice-report.json", "attack-report.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       const review = openReview(root, change, agents, fs.readFileSync(path.resolve(root, state.spec), "utf8"), config);
-      writeJson(root, "state.json", { ...state, active: true, review });
+      writeJson(root, "state.json", { ...state, active: true, review, commits: onBranch(root, state) });
       note(root, { run: state.id, event: "review", key: `${review.id} ${new Date().toISOString()}` });
       if (opts.json) { say(JSON.stringify({ base: review.from, fingerprint: review.fingerprint, judges: Object.fromEntries(agents.map((j) => [j, { folder: treePath(root, j), spec: lockedSpec(treePath(root, j)) }])) }, null, 2)); return 0; }
       say(`Review of ${review.fingerprint.slice(0, 12)} is open and ${state.spec} is locked. Give each judge its own folder and this base:`);
@@ -384,11 +409,31 @@ const commands: Record<string, Command> = {
       const renew = done && !strayed && !(partial && settled && !settled.partial);
       const next: Settled | undefined = renew ? { verdict, fingerprint: change.fingerprint, tree: change.tree, head: git(root, ["rev-parse", "HEAD"]).stdout.trim(), partial } : settled;
       if (done) closeTrees(root);
-      writeJson(root, "state.json", { ...state, holds, settled: next, active: verdict === "hold", review: state.review && { ...state.review, open: state.review.open && !done } });
+      writeJson(root, "state.json", { ...state, holds, settled: next, commits: onBranch(root, state), judged: renew ? judgedNow(root, state, change.from, change.tree) : state.judged, active: verdict === "hold", review: state.review && { ...state.review, open: state.review.open && !done } });
     }
     if (opts.json) say(JSON.stringify({ verdict, reasons, base: change.base, fingerprint: change.fingerprint, rounds: holds.length }, null, 2));
     else { say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}  against ${change.base}`); for (const r of reasons) say(`  - ${r}`); }
     return EXIT[verdict];
+  },
+
+  /** Called by the message hooks. Merge commits bring work in rather than make it, so they stay unlabelled. */
+  label([file, source]) {
+    const root = repoRoot();
+    const edited = process.env.GIT_EDITOR !== ":";
+    const state = openRun(root);
+    if (!file || !state) return 0;
+    const heads = path.resolve(root, git(root, ["rev-parse", "--git-path", "MERGE_HEAD"]).stdout.trim());
+    if (fs.existsSync(heads)) { noteMerge(root, state, fs.readFileSync(heads, "utf8").split("\n").filter(Boolean)); return 0; }
+    // While the message is still to be written, a label would keep an abandoned commit alive. These sources already have one;
+    // Git says "merge" for a revert or cherry-pick that opens an editor.
+    if (source && edited && !["message", "merge", "mail"].includes(source)) return 0;
+    const line = `${LABEL}: ${state.id}`;
+    // Emptying the message is how people abort a commit, so an empty one must stay empty.
+    const written = fs.readFileSync(file, "utf8").replace(/^.*-{8,} >8 -{8,}\n[^]*$/m, "");
+    // Git removes lines starting with "#" only when an editor was used, so "#12 fix it" may be a real message.
+    if (!git(root, ["stripspace", ...(edited ? ["--strip-comments"] : [])], { input: written }).stdout.trim()) return 0;
+    if (!fs.readFileSync(file, "utf8").split("\n").some((l) => l.trim() === line)) git(root, ["interpret-trailers", "--in-place", "--no-divider", "--if-exists", "add", "--trailer", line, path.resolve(file)]);
+    return 0;
   },
 
   gate(_, opts) {
@@ -479,7 +524,7 @@ function hook(kind: string | undefined): number {
     try {
       const saved = openRun(root);
       if (!saved) return 0;
-      const state = remember(root, saved);
+      const state = saved;
       const change = readChange(root, state.base);
       if (change.empty) return 0;
       const last = readJson<Decision>(root, "decision.json");

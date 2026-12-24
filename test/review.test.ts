@@ -102,14 +102,14 @@ test("merges are counted with the commits no verdict covered, however they were 
     const r = shipped(t);
     if (late) { r.write("src/late.js", "1\n"); r.git("add", "-A"); r.git("commit", "-qm", "late"); }
     r.aq("prudence", "status");
-    r.git("checkout", "-q", "main"); r.write("other.txt", "1\n"); r.git("add", "-A"); r.git("commit", "-qm", "someone else");
+    r.git("checkout", "-q", "main"); r.write("other.txt", "1\n"); r.git("add", "-A"); r.git("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "someone else");
     if (how === "merge") r.git("merge", "-q", "--no-edit", "work");
     else if (how === "squash") { r.git("merge", "-q", "--squash", "work"); r.git("commit", "-qm", "squashed"); }
     else r.git("cherry-pick", "main..work");
-    assert.equal(tally(r).merges, 0);
+    assert.equal(tally(r).merges, 0, how);
     r.git("update-ref", "refs/remotes/origin/main", "main"); r.git("branch", "-qD", "work");
     const out = r.aq("prudence", "end").out;
-    if (late) assert.match(out, /merged with 1 commit/); else assert.doesNotMatch(out, /Warning/);
+    if (late) assert.match(out, /1 run\(s\) merged with something/); else assert.doesNotMatch(out, /Warning/);
     const c = tally(r);
     assert.deepEqual([c.merges, c.unreviewedMerges], [1, late ? 1 : 0], how);
   };

@@ -21,6 +21,8 @@ export function repo(t: TestContext, { config, files = {} }: { config?: object; 
     git: (...a: string[]) => { const x = sh("git", a); assert.equal(x.status, 0, x.stderr); return x.stdout; },
     write: (f: string, s: string | object) => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), typeof s === "string" ? s : JSON.stringify(s)); },
     aq: (...a: string[]) => { const x = sh(process.execPath, [CLI, ...a]); return { code: x.status, out: x.stdout + x.stderr }; },
+    /** Label commits as an installed clone would, without the gate getting in the way of a test's pushes. */
+    label: () => { const x = sh(process.execPath, [CLI, "gate", "--install"]); assert.equal(x.status, 0, x.stderr); fs.rmSync(path.join(dir, ".git/hooks/pre-push")); },
     hook: (kind: string, input: object) => sh(process.execPath, [CLI, "hook", kind], JSON.stringify({ cwd: dir, ...input })).stdout,
   };
   r.git("init", "-q", "-b", "main");
@@ -45,7 +47,7 @@ export const tally = (r: Repo) => JSON.parse(r.aq("prudence", "counts", "--json"
 /** A run that reached SHIP, with the judged files committed. */
 export function shipped(t: TestContext, config?: object) {
   const r = repo(t, { config });
-  r.git("update-ref", "refs/remotes/origin/main", "main");
+  r.git("update-ref", "refs/remotes/origin/main", "main"); r.label();
   r.aq("prudence", "start", "--spec", "spec.md"); good(r); judgeAll(r);
   assert.match(r.aq("prudence", "decide").out, /^SHIP/);
   r.git("add", "-A"); r.git("commit", "-qm", "judged");
