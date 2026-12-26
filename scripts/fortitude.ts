@@ -64,10 +64,25 @@ export function runChecks(root: string, checks: Check[]): Finding[] {
   });
 }
 
+/** "seen": the line it points at was already there in an earlier round of the same run. */
+export interface Break { title: string; file?: string; line?: number; seen?: boolean }
+export interface Target { what: string; result: "broke" | "held" | "not tried" }
+/** What the adversary set out to attack. An empty list is allowed here; the caller decides what that is worth. */
+export function targets(report: unknown): Target[] {
+  const list = isObject(report) ? report.targets ?? [] : [];
+  if (!Array.isArray(list)) throw new UsageError('"targets" in the attack report must be a list');
+  return list.map((t: unknown, i): Target => {
+    if (!isObject(t) || typeof t.what !== "string" || !t.what.trim()) throw new UsageError(`attack target ${i + 1} needs "what"`);
+    const { result } = t;
+    if (result !== "broke" && result !== "held" && result !== "not tried") throw new UsageError(`attack target ${i + 1} needs a "result": broke, held or not tried`);
+    return { what: t.what.trim(), result };
+  });
+}
+
 /** A reported break counts only if its command fails here, with the output the reporter promised. */
-export function reproduce(root: string, report: unknown, restore?: () => void): { kept: Finding[]; dropped: string[] } {
+export function reproduce(root: string, report: unknown, restore?: () => void): { kept: Finding[]; dropped: string[]; breaks: Break[] } {
   if (!isObject(report) || !Array.isArray(report.findings)) throw new UsageError('the attack report needs a "findings" list (it may be empty)');
-  const kept: Finding[] = [], dropped: string[] = [];
+  const kept: Finding[] = [], dropped: string[] = [], breaks: Break[] = [];
   for (const [i, raw] of report.findings.entries()) {
     const f: unknown = raw;
     const need = (k: "title" | "run" | "output"): string => {
@@ -76,13 +91,14 @@ export function reproduce(root: string, report: unknown, restore?: () => void): 
       return v;
     };
     const title = need("title"), run = need("run"), output = need("output");
-    const { file, line } = f as { file?: unknown; line?: unknown };
+    const at = f as { file?: unknown; line?: unknown };
+    const file = typeof at.file === "string" ? path.posix.normalize(at.file) : undefined, line = typeof at.line === "number" ? at.line : undefined;
     const r = runShell(root, run, 300);
     restore?.();
     const couldNotRun = r.status === 126 || r.status === 127;
     const real = r.status !== 0 && !couldNotRun && !r.timedOut && r.output.includes(output.trim());
-    if (real) kept.push(finding("fortitude/reproduced", "error", `${title}\nReproduce: ${run}`, typeof file === "string" ? path.posix.normalize(file) : undefined, typeof line === "number" ? line : undefined));
+    if (real) { kept.push(finding("fortitude/reproduced", "error", `${title}\nReproduce: ${run}`, file, line)); breaks.push({ title, file, line }); }
     else dropped.push(`${title} (${r.status === 0 ? "the command passed" : r.timedOut ? "the command timed out" : couldNotRun ? "the command could not run" : "the promised output did not appear"})`);
   }
-  return { kept, dropped };
+  return { kept, dropped, breaks };
 }

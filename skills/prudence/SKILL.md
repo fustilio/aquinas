@@ -71,7 +71,9 @@ After a set number of failed rounds, `HOLD` becomes `ASK`. More attempts are not
 
 ## 5. Form the habit
 
-Run `aquinas prudence habits` and `aquinas prudence counts`. Report any count above zero. If a finding has recurred across runs, propose the strongest fix that would stop it:
+When the user has settled an `ASK`, record each answer: `aquinas prudence answer <rule> --worth-asking yes|no --reason "<what they said>"`. Say `yes` if the question led to a change or to a decision that was really theirs, and `no` if it only cost them time. Use their words, never your guess. The verdict does not change.
+
+Run `aquinas prudence habits` and `aquinas prudence counts`. Report interference, spec edits, unreviewed merges, and questions that were mostly not worth asking. If a finding has recurred across runs, propose the strongest fix that would stop it:
 
 1. Structure: leave only one way to do it.
 2. A type, lint rule or CI check whose message names the fix.

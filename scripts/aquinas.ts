@@ -8,9 +8,9 @@ import {
   type Change, type Check, type Finding, type Loose,
 } from "./lib.ts";
 import { isProtected, temperance } from "./temperance.ts";
-import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
+import { reproduce, runChecks, targets, weakenedGates, type Break } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
-import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
+import { asked, bench, habits, ledger, loadResults, minutesOpen, movedSince, note, record, resultFile, seenBefore, specChanged, treeOf, weigh, worth, type Decision, type Settled, type State } from "./prudence.ts";
 import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, noteMerge, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
@@ -21,6 +21,8 @@ const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
   aquinas prudence accept-spec --reason <why>    take a changed spec, once the user has agreed
   aquinas prudence skip <tool> --reason <why>    leave a tool out, on the record
   aquinas prudence decide                        ship, hold or ask
+  aquinas prudence answer <rule> --worth-asking yes|no --reason <why> [--file <file>]
+                                                 record what the user said about a question
   aquinas prudence status | habits | counts | end
   aquinas temperance                             size limits and protected paths
   aquinas justice list                           the requirements to judge
@@ -36,7 +38,7 @@ Options: --base <ref>, --json
 Exit codes: 0 pass or ship, 1 hold, 2 ask a human, 3 could not run`;
 
 interface Options {
-  base?: string; spec?: string; report?: string; attack?: string; reason?: string; out?: string; "fail-on"?: string; sarif?: string[]; json?: boolean; install?: boolean; pushed?: boolean; help?: boolean;
+  base?: string; spec?: string; report?: string; attack?: string; reason?: string; out?: string; "fail-on"?: string; sarif?: string[]; json?: boolean; install?: boolean; pushed?: boolean; help?: boolean; file?: string; "worth-asking"?: string;
 }
 type Command = (args: string[], opts: Options) => number;
 
@@ -223,8 +225,10 @@ const commands: Record<string, Command> = {
   fortitude(_, opts) {
     const { root, config, change, state, at, restore } = bar("fortitude", opts);
     const findings = weakenedGates(change);
-    let dropped: string[] = [];
-    if (opts.attack) { const r = reproduce(at, readInput(root, opts.attack), restore); findings.push(...r.kept); dropped = r.dropped; }
+    const report = opts.attack ? readInput(root, opts.attack) : undefined;
+    const aims = targets(report);
+    let dropped: string[] = [], breaks: Break[] = [];
+    if (opts.attack) { const r = reproduce(at, report, restore); findings.push(...r.kept); ({ dropped, breaks } = r); }
     const changed = new Set(change.files.map((f) => f.path));
     for (const file of opts.sarif ?? []) {
       for (const f of fromSarif(readText(root, file), file)) {
@@ -240,12 +244,19 @@ const commands: Record<string, Command> = {
     if (altered) {
       throw new UsageError("running the checks changed files in the repository, so no verdict would hold. Ignore their output in .gitignore, or stop them writing it");
     }
-    const incomplete = opts.attack ? undefined : "nobody has tried to break the change; pass --attack <file>";
-    publish(root, "fortitude", findings, change, opts, { checks: config.checks.map((c) => c.name), dropped, ...(incomplete ? { incomplete } : {}) });
+    const incomplete = !opts.attack ? "nobody has tried to break the change; pass --attack <file>"
+      : aims.every((a) => a.result === "not tried") ? 'the attack report names nothing it tried; list each target under "targets"' : undefined;
+    if (opts.attack && state?.review) {
+      const { id } = state.review;
+      const attack = { review: id, tree: change.tree, targets: aims, breaks: breaks.map((b) => ({ ...b, seen: seenBefore(root, state.id, change.tree, b) })), dropped: dropped.length, minutes: minutesOpen(root, state.id, id) };
+      note(root, { run: state.id, event: "attack", key: `${id} ${new Date().toISOString()}`, attack });
+    }
+    publish(root, "fortitude", findings, change, opts, { checks: config.checks.map((c) => c.name), dropped, targets: aims, ...(incomplete ? { incomplete } : {}) });
     if (!opts.json) {
       say(`fortitude: ${config.checks.length} check(s) run, ${findings.length} finding(s)${dropped.length ? `, ${dropped.length} unproven claim(s) dropped` : ""}`);
       show(findings);
       for (const d of dropped) say(`  dropped  ${d}`);
+      for (const a of aims) if (a.result === "not tried") say(`  not tried  ${a.what}`);
       if (state && !config.setup && findings.some((f) => f.rule === "fortitude/check-failed")) say(`  note  checks ran in ${path.relative(root, room)}. If they only lack installed files, set "setup" in ${CONFIG}`);
       if (!config.checks.length) say(`  note  no checks are configured in ${CONFIG}`);
       if (incomplete) say(`  note  incomplete: ${incomplete}`);
@@ -320,12 +331,16 @@ const commands: Record<string, Command> = {
     const saved = readJson<State>(root, "state.json");
     if (sub === "counts") {
       if (saved) noteLandings(root, saved);
-      const c = counts(root);
+      const c = { ...counts(root), ...worth(root) };
       if (opts.json) { say(JSON.stringify(c, null, 2)); return 0; }
       say(`Judge interference: ${c.interference} in ${c.reviews} review(s) (${c.interferenceInCheckout} in the checkout, ${c.interferenceInCopy} in a judge's copy)`);
       say(`Spec edits after review started: ${c.specEditsAfterReview}`);
       say(`Runs merged with unreviewed work: ${c.unreviewedMerges} of ${c.merges} seen merged`);
       say(`Finished runs with no merge seen: ${c.runsWithNoMergeSeen}`);
+      const { attacks: a } = c;
+      say(`Attacks: ${a.rounds} round(s), ${a.breaks} proven break(s), ${a.dropped} claim(s) dropped, ${a.targets} target(s) of which ${a.notTried} not tried, ${a.minutes} minute(s)`);
+      say(`Breaks an earlier round could have found: ${a.missedEarlier} of ${a.breaks} (${a.missedUnknown} unknown)`);
+      for (const q of c.questions) say(`Question ${q.rule}: asked ${q.asked}, answered ${q.answered}, worth asking ${q.worthAsking}`);
       return 0;
     }
     if (!saved) throw new UsageError("no run: begin with prudence start --spec <file>");
@@ -371,6 +386,20 @@ const commands: Record<string, Command> = {
       say(`New spec accepted: ${reqs.length} requirement(s). Failed rounds are back to 0 and every judge must run again.`);
       return 0;
     }
+    if (sub === "answer") {
+      const yes = opts["worth-asking"];
+      const open = asked(root, state.id);
+      const mine = open.filter((q) => q.rule === arg && (opts.file === undefined || q.file === opts.file));
+      const name = (q: { rule: string; file?: string }) => `${q.rule}${q.file ? ` --file ${q.file}` : ""}`;
+      if (!arg || !mine.length) throw new UsageError(open.length ? `this run asked: ${open.map(name).join(", ")}` : "this run has asked no questions");
+      if (mine.length > 1) throw new UsageError(`this was asked more than once; choose one: ${mine.map(name).join(", ")}`);
+      if (yes !== "yes" && yes !== "no") throw new UsageError("answer needs --worth-asking yes or no");
+      if (!opts.reason?.trim()) throw new UsageError("answer needs --reason, saying what the user decided");
+      const about = { rule: arg, file: mine[0]?.file };
+      note(root, { run: state.id, event: "answer", key: `${name(about)} ${new Date().toISOString()}`, about, worthAsking: yes === "yes", reason: opts.reason.trim() });
+      say(`Recorded: ${name(about)} was ${yes === "yes" ? "" : "not "}worth asking. The verdict stays as it is.`);
+      return 0;
+    }
     if (sub === "skip") {
       const judges = bench(loadConfig(root).judges);
       if (!arg || !judges.includes(arg)) throw new UsageError(`skip one of: ${judges.join(", ")}`);
@@ -400,7 +429,7 @@ const commands: Record<string, Command> = {
     if (strayed) { reasons.unshift("the commits since the last verdict do not hold what was judged; commit exactly that, or review again"); if (verdict === "ship") verdict = "hold"; }
     if (sub === "decide") {
       const rules = fresh.flatMap((r) => r.findings.map((f) => f.rule));
-      record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules });
+      record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules, questions: fresh.flatMap((r) => r.findings.flatMap((f) => (f.level === "warning" ? [{ rule: f.rule, file: f.file }] : []))) });
       // Copies are kept only while a judge still has to report on this version.
       const judged = (t: string) => results[t]?.fingerprint === change.fingerprint && !results[t].incomplete;
       const done = judges.every((t) => judged(t) || state.skips[t]);
@@ -554,7 +583,7 @@ function main(): number {
       args: rest, allowPositionals: true,
       options: {
         base: { type: "string" }, spec: { type: "string" }, report: { type: "string" }, attack: { type: "string" }, reason: { type: "string" },
-        out: { type: "string" }, "fail-on": { type: "string" }, sarif: { type: "string", multiple: true }, json: { type: "boolean" }, install: { type: "boolean" }, pushed: { type: "boolean" }, help: { type: "boolean", short: "h" },
+        out: { type: "string" }, "fail-on": { type: "string" }, sarif: { type: "string", multiple: true }, json: { type: "boolean" }, install: { type: "boolean" }, pushed: { type: "boolean" }, help: { type: "boolean", short: "h" }, file: { type: "string" }, "worth-asking": { type: "string" },
       },
   });
   let parsed: ReturnType<typeof parse>;

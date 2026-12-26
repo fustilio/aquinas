@@ -66,7 +66,8 @@ HOLD  bf6177bc8f03  round 1 of 3  against origin/main
 - **Verdicts expire.** Each one is tied to the exact files. Any later commit cancels `SHIP`, and the pre-push gate stops it.
 - **Errors hold and doubts go to a human.** A removed test might be right, so it is a question, not a failure.
 - **Fixing has a limit.** After three failed rounds, `prudence` stops and asks.
-- **Mistakes are remembered.** `prudence habits` lists findings that recur across runs, so you can turn each into a type, lint rule or test. `prudence counts` shows how often the guards above caught something.
+- **Mistakes are remembered.** `prudence habits` lists findings that recur across runs, so you can turn each into a type, lint rule or test. `prudence counts` shows how often the guards above caught something, what each attack found or missed, and which questions were worth your time.
+- **The attack is planned.** The adversary first lists what the change can affect, riskiest first, and says what it did not try.
 
 In Claude Code, three hooks add force. Two ask you before the agent edits a protected path or a locked spec, or accepts a changed spec. The third stops the agent, once, from finishing with a change that has not been judged. All stay silent in repositories that do not use Aquinas.
 

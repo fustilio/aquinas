@@ -38,7 +38,10 @@ export const good = (r: Repo) => r.write("src/a.js", "export const greet = (name
 export const R1 = { id: "R1", status: "met", evidence: [{ file: "src/a.js", line: 1, quote: "`Hello, ${name}`" }] };
 export const R2 = { id: "R2", status: "met", evidence: [{ absent: "const hello" }] };
 export const REPORT = { requirements: [R1, R2] };
-export function judgeAll(r: Repo, report: object = REPORT, attack: object = { findings: [] }) {
+/** An attack that was made and found nothing. */
+export const TRIED = [{ what: "greet with an empty name", result: "held" }];
+export const NOTHING = { targets: TRIED, findings: [] };
+export function judgeAll(r: Repo, report: object = REPORT, attack: object = NOTHING) {
   r.write(".aquinas/run/j.json", report); r.write(".aquinas/run/f.json", attack);
   if (fs.existsSync(path.join(r.dir, ".aquinas/run/state.json"))) { const x = r.aq("prudence", "review"); assert.equal(x.code, 0, x.out); }
   return [r.aq("temperance"), r.aq("justice", "--report", ".aquinas/run/j.json"), r.aq("fortitude", "--attack", ".aquinas/run/f.json")];
