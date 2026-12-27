@@ -64,8 +64,8 @@ export function runChecks(root: string, checks: Check[]): Finding[] {
   });
 }
 
-/** "seen": the line it points at was already there in an earlier round of the same run. */
-export interface Break { title: string; file?: string; line?: number; seen?: boolean }
+/** "text" is the line it points at. "seen": that line was already there in an earlier round. "again": a round already reported it. */
+export interface Break { title: string; file?: string; line?: number; text?: string; seen?: boolean; again?: boolean }
 export interface Target { what: string; result: "broke" | "held" | "not tried" }
 /** What the adversary set out to attack. An empty list is allowed here; the caller decides what that is worth. */
 export function targets(report: unknown): Target[] {

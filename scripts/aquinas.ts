@@ -10,7 +10,7 @@ import {
 import { isProtected, temperance } from "./temperance.ts";
 import { reproduce, runChecks, targets, weakenedGates, type Break } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
-import { asked, bench, habits, ledger, loadResults, minutesOpen, movedSince, note, record, resultFile, seenBefore, specChanged, treeOf, weigh, worth, type Decision, type Settled, type State } from "./prudence.ts";
+import { asked, bench, habits, history, ledger, loadResults, minutesTaken, movedSince, note, record, resultFile, specChanged, treeOf, weigh, worth, type Decision, type Settled, type State } from "./prudence.ts";
 import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, noteMerge, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
@@ -229,6 +229,12 @@ const commands: Record<string, Command> = {
     const aims = targets(report);
     let dropped: string[] = [], breaks: Break[] = [];
     if (opts.attack) { const r = reproduce(at, report, restore); findings.push(...r.kept); ({ dropped, breaks } = r); }
+    // Recorded before the checks run: if they fail to give a verdict, what the attack found is still true.
+    if (opts.attack && state?.review) {
+      const { id } = state.review;
+      const attack = { review: id, tree: change.tree, targets: aims, breaks: breaks.map((b) => history(root, state.id, id, change.tree, b)), dropped: dropped.length, minutes: minutesTaken(root, state.id, id, opts.attack) };
+      note(root, { run: state.id, event: "attack", key: `${id} ${new Date().toISOString()}`, attack });
+    }
     const changed = new Set(change.files.map((f) => f.path));
     for (const file of opts.sarif ?? []) {
       for (const f of fromSarif(readText(root, file), file)) {
@@ -246,11 +252,6 @@ const commands: Record<string, Command> = {
     }
     const incomplete = !opts.attack ? "nobody has tried to break the change; pass --attack <file>"
       : aims.every((a) => a.result === "not tried") ? 'the attack report names nothing it tried; list each target under "targets"' : undefined;
-    if (opts.attack && state?.review) {
-      const { id } = state.review;
-      const attack = { review: id, tree: change.tree, targets: aims, breaks: breaks.map((b) => ({ ...b, seen: seenBefore(root, state.id, change.tree, b) })), dropped: dropped.length, minutes: minutesOpen(root, state.id, id) };
-      note(root, { run: state.id, event: "attack", key: `${id} ${new Date().toISOString()}`, attack });
-    }
     publish(root, "fortitude", findings, change, opts, { checks: config.checks.map((c) => c.name), dropped, targets: aims, ...(incomplete ? { incomplete } : {}) });
     if (!opts.json) {
       say(`fortitude: ${config.checks.length} check(s) run, ${findings.length} finding(s)${dropped.length ? `, ${dropped.length} unproven claim(s) dropped` : ""}`);
@@ -367,7 +368,7 @@ const commands: Record<string, Command> = {
       for (const f of ["justice-report.json", "attack-report.json"]) fs.rmSync(path.join(root, RUN_DIR, f), { force: true });
       const review = openReview(root, change, agents, fs.readFileSync(path.resolve(root, state.spec), "utf8"), config);
       writeJson(root, "state.json", { ...state, active: true, review, commits: onBranch(root, state) });
-      note(root, { run: state.id, event: "review", key: `${review.id} ${new Date().toISOString()}` });
+      note(root, { run: state.id, event: "review", key: `${review.id} ${new Date().toISOString()}`, tree: review.tree });
       if (opts.json) { say(JSON.stringify({ base: review.from, fingerprint: review.fingerprint, judges: Object.fromEntries(agents.map((j) => [j, { folder: treePath(root, j), spec: lockedSpec(treePath(root, j)) }])) }, null, 2)); return 0; }
       say(`Review of ${review.fingerprint.slice(0, 12)} is open and ${state.spec} is locked. Give each judge its own folder and this base:`);
       say(`  base: ${review.from}`);
@@ -389,10 +390,10 @@ const commands: Record<string, Command> = {
     if (sub === "answer") {
       const yes = opts["worth-asking"];
       const open = asked(root, state.id);
-      const mine = open.filter((q) => q.rule === arg && (opts.file === undefined || q.file === opts.file));
+      const mine = open.filter((q) => q.rule === arg && (opts.file === undefined || (q.file ?? "") === opts.file));
       const name = (q: { rule: string; file?: string }) => `${q.rule}${q.file ? ` --file ${q.file}` : ""}`;
       if (!arg || !mine.length) throw new UsageError(open.length ? `this run asked: ${open.map(name).join(", ")}` : "this run has asked no questions");
-      if (mine.length > 1) throw new UsageError(`this was asked more than once; choose one: ${mine.map(name).join(", ")}`);
+      if (mine.length > 1) throw new UsageError(`this was asked more than once; choose one: ${mine.map((q) => (q.file ? name(q) : `${q.rule} --file ""`)).join(", ")}`);
       if (yes !== "yes" && yes !== "no") throw new UsageError("answer needs --worth-asking yes or no");
       if (!opts.reason?.trim()) throw new UsageError("answer needs --reason, saying what the user decided");
       const about = { rule: arg, file: mine[0]?.file };

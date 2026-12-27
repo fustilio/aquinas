@@ -15,7 +15,7 @@ export interface Decision { run: string; at: string; verdict: Verdict; fingerpri
 export interface Question { rule: string; file?: string }
 export interface Attack { review: string; tree: string; targets: Target[]; breaks: Break[]; dropped: number; minutes?: number }
 /** Something a guard caught. "key" names the incident, so seeing it twice does not count it twice. */
-export interface Incident { run: string; event: "review" | "interference" | "spec-edited" | "spec-restored" | "spec-accepted" | "merged" | "ended" | "attack" | "answer"; key: string; at?: string; judge?: string; where?: "checkout" | "copy"; reason?: string; unreviewed?: number; attack?: Attack; about?: Question; worthAsking?: boolean }
+export interface Incident { run: string; event: "review" | "interference" | "spec-edited" | "spec-restored" | "spec-accepted" | "merged" | "ended" | "attack" | "answer"; key: string; at?: string; judge?: string; where?: "checkout" | "copy"; reason?: string; unreviewed?: number; attack?: Attack; tree?: string; about?: Question; worthAsking?: boolean }
 interface Scales { judges: readonly string[]; results: Results; skips: Skips; fingerprint: string; specChanged: boolean; rounds: number; maxRounds: number }
 
 export const JUDGES: readonly Judge[] = ["temperance", "justice", "fortitude"];
@@ -97,20 +97,34 @@ export function attacks(root: string, run?: string): Attack[] {
   return [...byReview.values()];
 }
 
-/** Was the line a break points at already there when an earlier round looked? If so, that round missed it. */
-export function seenBefore(root: string, run: string, tree: string, at: { file?: string; line?: number }): boolean | undefined {
-  if (!at.file || !at.line) return undefined;
-  const lines = (t: string): string[] => { const r = git(root, ["show", `${t}:${at.file}`], { allowFail: true }); return r.status === 0 ? r.stdout.split("\n").map((l) => l.trim()) : []; };
-  const text = lines(tree)[at.line - 1];
-  // A line such as "}" is in every version, so it says nothing.
-  if (!text || !/\w{3}/.test(text)) return undefined;
-  return attacks(root, run).some((a) => a.tree !== tree && lines(a.tree).includes(text));
+/** The files of an earlier version, with a renamed file found under its old name. */
+function oldLines(root: string, old: string, now: string, file: string): string[] {
+  const show = (f: string) => git(root, ["show", `${old}:${f}`], { allowFail: true });
+  let r = show(file);
+  if (r.status !== 0) {
+    const parts = git(root, ["diff", "-z", "--name-status", "-M", "--diff-filter=R", old, now], { allowFail: true }).stdout.split("\0");
+    const from = parts.findIndex((p, i) => i % 3 === 2 && p === file) - 1;
+    if (from > 0) r = show(parts[from] ?? file);
+  }
+  return r.status === 0 ? r.stdout.split("\n").map((l) => l.trim()) : [];
 }
 
-/** How long the review had been open. The adversary works for most of it, so this is close to what the attack cost. */
-export function minutesOpen(root: string, run: string, review: string): number | undefined {
+/** Was a break's line already there in an earlier round of this run ("seen"), and did a round report a break on it then ("again")? */
+export function history(root: string, run: string, review: string, tree: string, b: Break): Break {
+  if (!b.file || !b.line) return b;
+  const text = oldLines(root, tree, tree, b.file)[b.line - 1];
+  // A line such as "}" is in every version, so it says nothing.
+  if (!text || !/[\p{L}\p{N}_]{3}/u.test(text)) return b;
+  const rounds = new Map(ledger(root).flatMap((e) => ("event" in e && e.run === run && e.event === "review" && e.tree && !e.key.startsWith(`${review} `) ? [[e.key.split(" ")[0], e.tree] as const] : [])));
+  const again = attacks(root, run).some((a) => a.review !== review && a.breaks.some((x) => x.text === text));
+  return { ...b, text, seen: [...rounds.values()].some((t) => oldLines(root, t, tree, b.file ?? "").includes(text)), ...(again ? { again } : {}) };
+}
+
+/** Minutes from opening the review to writing the report. Unknown if the report is older than the review. */
+export function minutesTaken(root: string, run: string, review: string, report: string): number | undefined {
   const opened = ledger(root).findLast((e) => "event" in e && e.run === run && e.event === "review" && e.key.startsWith(`${review} `))?.at;
-  return opened ? Math.round((Date.now() - Date.parse(opened)) / 6000) / 10 : undefined;
+  const minutes = (fs.statSync(path.resolve(root, report)).mtimeMs - Date.parse(opened ?? "")) / 60000;
+  return minutes >= 0 ? Math.round(minutes * 10) / 10 : undefined;
 }
 
 /** What the attacks found, and how often the questions were worth a human's time. */
@@ -125,7 +139,7 @@ export function worth(root: string) {
     rules.set(q.rule, r);
   }
   return {
-    attacks: { rounds: all.length, targets: targets.length, notTried: targets.filter((t) => t.result === "not tried").length, breaks: breaks.length, missedEarlier: breaks.filter((b) => b.seen).length, missedUnknown: breaks.filter((b) => b.seen === undefined).length, dropped: all.reduce((n, a) => n + a.dropped, 0), minutes: Math.round(all.reduce((n, a) => n + (a.minutes ?? 0), 0) * 10) / 10 },
+    attacks: { rounds: all.length, targets: targets.length, notTried: targets.filter((t) => t.result === "not tried").length, breaks: breaks.length, missedEarlier: breaks.filter((b) => b.seen && !b.again).length, missedUnknown: breaks.filter((b) => b.seen === undefined).length, dropped: all.reduce((n, a) => n + a.dropped, 0), minutes: Math.round(all.reduce((n, a) => n + (a.minutes ?? 0), 0) * 10) / 10 },
     questions: [...rules].map(([rule, r]) => ({ rule, ...r })).sort((a, b) => b.asked - a.asked || a.rule.localeCompare(b.rule)),
   };
 }

@@ -44,12 +44,48 @@ test("each attack is recorded, with breaks an earlier round could have found", (
   judgeAll(r, REPORT, { targets: TRIED, findings: [{ ...boom, file: "src/b.js", line: 2 }, { ...boom, file: "src/b.js", line: 3 }, { ...boom, file: "src/b.js" }, boom] });
   const [one, two] = events(r, "attack").map((e) => e.attack);
   assert.deepEqual([one.targets, one.dropped, one.breaks[0].seen], [TRIED, 1, false]);
-  assert.ok(one.minutes >= 0 && one.minutes < 2);
+  assert.equal(one.minutes, undefined, "the report is older than the review");
   assert.deepEqual(two.breaks.map((b: { seen?: boolean }) => b.seen), [true, false, undefined, undefined]);
   r.aq("fortitude", "--attack", ".aquinas/run/f.json");
   const { attacks } = tally(r);
   assert.deepEqual({ ...attacks, minutes: 0 }, { rounds: 2, targets: 2, notTried: 0, breaks: 5, missedEarlier: 1, missedUnknown: 2, dropped: 1, minutes: 0 });
   assert.match(r.aq("prudence", "counts").out, /2 round\(s\), 5 proven[^]*found: 1 of 5 \(2 unknown\)/);
+});
+
+const breaksIn = (r: Repo) => events(r, "attack").map((e) => e.attack.breaks[0]);
+const at = (line: number, file = "src/b.js") => ({ targets: TRIED, findings: [{ ...boom, file, line }] });
+
+test("a break counts as missed only when an earlier round could have found it and did not", (t) => {
+  const r = repo(t, { files: { "src/b.js": "export const first = 1;\nexport const second = 2;\n" } });
+  start(r);
+  judgeAll(r);
+  judgeAll(r, REPORT, at(1)); // the same files, reviewed again
+  judgeAll(r, REPORT, at(1)); // a failed fix: found again, so not missed
+  r.git("mv", "src/b.js", "src/moved.js");
+  judgeAll(r, REPORT, at(2, "src/moved.js"));
+  assert.deepEqual(breaksIn(r).filter(Boolean).map((b) => [b.seen, b.again ?? false]), [[true, false], [true, true], [true, false]]);
+  assert.equal(tally(r).attacks.missedEarlier, 2);
+});
+
+test("a round that ended before the attack still counts as an earlier round", (t) => {
+  const r = repo(t);
+  start(r);
+  r.write("src/b.js", "export const first = 1;\n");
+  r.aq("prudence", "review");
+  r.write("src/c.js", "export const other = 1;\n");
+  judgeAll(r, REPORT, at(1));
+  assert.equal(breaksIn(r)[0].seen, true);
+});
+
+test("minutes run from the review to the report, whatever the checks take", (t) => {
+  const r = repo(t, { config: { checks: [{ name: "alters", run: "date > out.txt" }] } });
+  start(r); r.aq("prudence", "review");
+  r.write(".aquinas/run/f.json", { targets: TRIED, findings: [] });
+  const later = new Date(Date.now() + 6 * 60000);
+  fs.utimesSync(path.join(r.dir, ".aquinas/run/f.json"), later, later);
+  assert.equal(r.aq("fortitude", "--attack", ".aquinas/run/f.json").code, 3);
+  const [one] = events(r, "attack");
+  assert.ok(Math.abs(one.attack.minutes - 6) < 1, "recorded even though the checks gave no verdict");
 });
 
 test("answers are recorded once per question and never change the verdict", (t) => {
@@ -81,6 +117,18 @@ test("a rule raised in several files needs --file", (t) => {
   assert.match(r.aq(...args).out, /choose one[^]*src\/b\.js[^]*src\/c\.js/);
   assert.equal(r.aq(...args, "--file", "src/c.js").code, 0);
   assert.deepEqual(tally(r).questions, [{ rule: "fortitude/check-suppressed", asked: 2, answered: 1, worthAsking: 1 }]);
+});
+
+test("a question with no file can be answered beside one that has a file", (t) => {
+  const r = repo(t, { config: { judges: [{ name: "extra", use: "x" }] } });
+  start(r); judgeAll(r);
+  const at = (uri?: string) => ({ ruleId: "r/x", level: "warning", message: { text: "?" }, ...(uri ? { locations: [{ physicalLocation: { artifactLocation: { uri } } }] } : {}) });
+  r.write(".aquinas/run/x.sarif", { runs: [{ tool: { driver: { name: "x" } }, results: [at(), at("src/a.js")] }] });
+  r.aq("judge", "extra", "--sarif", ".aquinas/run/x.sarif"); r.aq("prudence", "decide");
+  const args = ["prudence", "answer", "r/x", "--worth-asking", "yes", "--reason", "x"];
+  assert.match(r.aq(...args).out, /choose one: r\/x --file "", r\/x --file src\/a\.js/);
+  assert.equal(r.aq(...args, "--file", "").code, 0);
+  assert.equal(tally(r).questions[0].answered, 1);
 });
 
 test("ledgers from earlier versions still work", (t) => {
