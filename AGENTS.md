@@ -12,4 +12,6 @@
 | A judge that a team adds must run, and cannot replace a built-in one | `test/aquinas.test.ts` |
 | Aquinas names slots, never the tools that fill them, and never takes an API key | Review |
 | Gate rules stay warnings, because some relaxations are right | Review |
+| The budget asks before spending more; it never cuts or downgrades the attacker | `test/budget.test.ts`, review |
+| A broken meter never stops an agent or a session | `test/budget.test.ts` |
 | Changes to a skill's wording are tried with a real agent before release | Review |

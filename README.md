@@ -66,9 +66,10 @@ HOLD  bf6177bc8f03  round 1 of 3  against origin/main
 - **Verdicts expire.** Each one is tied to the exact files. Any later commit cancels `SHIP`, and the pre-push gate stops it.
 - **Errors hold and doubts go to a human.** A removed test might be right, so it is a question, not a failure.
 - **Fixing has a limit.** After three failed rounds, `prudence` stops and asks.
+- **Spending has a limit.** During a run, a hook meters what the session and its agents use, lets at most two agents run at once, and asks you before an agent starts once the run is past its budget. It never cuts or downgrades the attacker to save money, because that is where the bugs are found. `prudence counts` shows the cost per run and per reproduced break.
 - **Mistakes are remembered.** `prudence habits` lists findings that recur across runs, so you can turn each into a type, lint rule or test. `prudence counts` shows how often the guards above caught something.
 
-In Claude Code, three hooks add force. Two ask you before the agent edits a protected path or a locked spec, or accepts a changed spec. The third stops the agent, once, from finishing with a change that has not been judged. All stay silent in repositories that do not use Aquinas.
+In Claude Code, hooks add force. Two ask you before the agent edits a protected path or a locked spec, or accepts a changed spec. One stops the agent, once, from finishing with a change that has not been judged. Two more keep the budget: one meters each agent when it stops, and one checks the budget before an agent starts. Starting a run in a session that already holds more than 150,000 tokens of context asks whether to hand off to a fresh session first, since every turn re-reads that context. All stay silent in repositories that do not use Aquinas.
 
 ## Configure
 
@@ -86,7 +87,17 @@ In Claude Code, three hooks add force. Two ask you before the agent edits a prot
 }
 ```
 
-Every key is optional. `base` means that branch on `origin` when there is one, so a stale local copy does no harm. The config file itself is always protected. Lockfiles and snapshots do not count towards size; change that with `uncounted`.
+Every key is optional, including `budget`:
+
+```json
+{
+  "budget": { "usd": 5, "parallel": 2, "handoff": 150000, "models": { "justice": "sonnet" } }
+}
+```
+
+`usd` is the spend per run, at API prices, before an agent needs your yes. On a subscription the figure is not a bill, but it tracks how fast the run uses your limit. `parallel` is how many agents may run at once, `handoff` the session size in tokens that suggests a fresh session, and `models` the model each judge starts on. `justice` checks quoted evidence, so it starts on Sonnet; `fortitude` keeps the session's model unless you set one. Prices for current models are built in; add `rates` to set your own, in dollars per million tokens.
+
+`base` means that branch on `origin` when there is one, so a stale local copy does no harm. The config file itself is always protected. Lockfiles and snapshots do not count towards size; change that with `uncounted`.
 
 Every tool writes [SARIF](https://sarifweb.azurewebsites.net/), and `fortitude` reads it, so results from Semgrep, CodeQL or Trivy can join the verdict. See [all findings](docs/findings.md).
 
@@ -135,6 +146,7 @@ Everything runs on your machine, with no hosted CI, credits or model calls. If y
 - **Local gates rely on cooperation.** An agent with a shell could forge a report, edit a file without the hook seeing or merge on GitHub without pushing. Outside Claude Code, nothing makes `accept-spec` wait for you. The pre-push gate is harder to miss, but `git push --no-verify` skips it. Only a check on a machine the agent does not control is certain.
 - **Some late changes are still missed.** A merge is not seen if its commits lost their label, for example in a squash merge that dropped the commit messages; `prudence counts` shows how many finished runs have no merge seen. Git keeps no record of which commits a rebase or fast-forward landed together, so an unlabelled commit that lands that way is not noticed. A spec edited in one run is accepted again after an unrelated run in between.
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
+- **Costs are estimates.** The meter reads Claude Code's transcripts, prices them at API rates and cannot see other tools. Two agents that stop at the same moment can record their costs out of order, and an agent that stops without the hook seeing it counts as running for 45 minutes.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.
 

@@ -20,6 +20,7 @@ export type Station = (typeof STATIONS)[number];
 export interface CustomJudge { name: string; use: string }
 export interface Check { name: string; run: string; timeout?: number }
 export interface Config {
+  budget: Budget;
   base?: string;
   limits: { files: number; lines: number; rounds: number };
   protect: string[];
@@ -43,8 +44,50 @@ export type Loose = Record<string, unknown>;
 export const isObject = (v: unknown): v is Loose => typeof v === "object" && v !== null && !Array.isArray(v);
 export const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+/** Dollars per million tokens. Estimates at API prices: on a subscription they show the share of the limit, not a bill. */
+export interface Rates { input: number; output: number; cacheRead: number; cacheWrite: number }
+/**
+ * Temperance for the process, not the change: how much a run may consume.
+ * It limits how many agents run at once and asks before spending past the cap.
+ * It never chooses a cheaper attacker: fortitude keeps the session's model unless a team sets one.
+ */
+export interface Budget { usd: number; parallel: number; handoff: number; models: Record<string, string>; rates: Record<string, Rates> }
+
+export const BUDGET_DEFAULTS: Budget = { usd: 5, parallel: 2, handoff: 150_000, models: { justice: "sonnet" }, rates: {} };
+
+export function parseBudget(raw: unknown, where: string): Budget {
+  if (raw === undefined) return { ...BUDGET_DEFAULTS, models: { ...BUDGET_DEFAULTS.models } };
+  if (!isObject(raw)) throw new UsageError(`${where}: "budget" must be an object`);
+  for (const k of Object.keys(raw)) if (!["usd", "parallel", "handoff", "models", "rates"].includes(k)) throw new UsageError(`${where}: unknown budget key "${k}"`);
+  const num = (k: "usd" | "parallel" | "handoff", whole: boolean, min: number): number => {
+    const v = raw[k];
+    if (v === undefined) return BUDGET_DEFAULTS[k];
+    if (typeof v !== "number" || !Number.isFinite(v) || v < min || (whole && !Number.isInteger(v))) throw new UsageError(`${where}: budget.${k} must be ${whole ? "a whole number" : "a number"} of at least ${min}`);
+    return v;
+  };
+  const models: Record<string, string> = { ...BUDGET_DEFAULTS.models };
+  if (raw.models !== undefined) {
+    if (!isObject(raw.models)) throw new UsageError(`${where}: budget.models must map a judge to a model`);
+    for (const [k, v] of Object.entries(raw.models)) {
+      if (typeof v !== "string" || !v.trim()) throw new UsageError(`${where}: budget.models.${k} must name a model`);
+      models[k] = v.trim();
+    }
+  }
+  const rates: Record<string, Rates> = {};
+  if (raw.rates !== undefined) {
+    if (!isObject(raw.rates)) throw new UsageError(`${where}: budget.rates must map part of a model name to its prices`);
+    for (const [k, v] of Object.entries(raw.rates)) {
+      const ok = isObject(v) && (["input", "output", "cacheRead", "cacheWrite"] as const).every((f) => typeof v[f] === "number" && (v[f] as number) >= 0);
+      if (!ok) throw new UsageError(`${where}: budget.rates.${k} needs input, output, cacheRead and cacheWrite, in dollars per million tokens`);
+      rates[k] = v as unknown as Rates;
+    }
+  }
+  return { usd: num("usd", false, 0.01), parallel: num("parallel", true, 1), handoff: num("handoff", true, 1000), models, rates };
+}
+
 export const DEFAULTS: Config = {
   limits: { files: 20, lines: 400, rounds: 3 },
+  budget: parseBudget(undefined, CONFIG),
   protect: [".github/workflows/**"],
   uncounted: ["**/package-lock.json", "**/*.lock", "**/*.lockb", "**/pnpm-lock.yaml", "**/*.snap"],
   checks: [],
@@ -73,7 +116,7 @@ export function parseConfig(text: string, where = CONFIG): Config {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new UsageError(`${where} is not valid JSON: ${errorText(e)}`); }
   if (!isObject(raw)) throw new UsageError(`${where} must be an object`);
-  const known = new Set(["base", "limits", "protect", "uncounted", "checks", "stations", "judges", "setup", "$schema"]);
+  const known = new Set(["base", "limits", "protect", "uncounted", "checks", "stations", "judges", "setup", "budget", "$schema"]);
   for (const k of Object.keys(raw)) if (!known.has(k)) throw new UsageError(`${where}: unknown key "${k}"`);
   if (raw.base !== undefined && typeof raw.base !== "string") throw new UsageError(`${where}: "base" must be a string`);
   if (raw.setup !== undefined && (typeof raw.setup !== "string" || !raw.setup.trim())) throw new UsageError(`${where}: "setup" must be a command`);
@@ -113,7 +156,7 @@ export function parseConfig(text: string, where = CONFIG): Config {
     if (["prudence", "justice", "fortitude", "temperance"].includes(j.name) || judges.some((o) => o.name === j.name)) throw new UsageError(`${where}: judge name "${j.name}" is already taken`);
     judges.push({ name: j.name, use: j.use.trim() });
   }
-  return { base: raw.base, limits, protect: patterns("protect"), uncounted: patterns("uncounted"), checks, stations, judges, setup: raw.setup };
+  return { base: raw.base, limits, protect: patterns("protect"), uncounted: patterns("uncounted"), checks, stations, judges, setup: raw.setup, budget: parseBudget(raw.budget, where) };
 }
 
 export function loadConfig(root: string): Config {

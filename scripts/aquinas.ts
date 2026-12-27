@@ -11,6 +11,7 @@ import { isProtected, temperance } from "./temperance.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
 import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
+import { agentTranscript, contextOf, dollars, loadSpend, meter, promptOf, running, started, stopped, type Spend } from "./budget.ts";
 import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, noteMerge, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
@@ -21,7 +22,7 @@ const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
   aquinas prudence accept-spec --reason <why>    take a changed spec, once the user has agreed
   aquinas prudence skip <tool> --reason <why>    leave a tool out, on the record
   aquinas prudence decide                        ship, hold or ask
-  aquinas prudence status | habits | counts | end
+  aquinas prudence status | habits | counts | handoff | end
   aquinas temperance                             size limits and protected paths
   aquinas justice list                           the requirements to judge
   aquinas justice --report <file>                check a judge's report and its evidence
@@ -326,6 +327,8 @@ const commands: Record<string, Command> = {
       say(`Spec edits after review started: ${c.specEditsAfterReview}`);
       say(`Runs merged with unreviewed work: ${c.unreviewedMerges} of ${c.merges} seen merged`);
       say(`Finished runs with no merge seen: ${c.runsWithNoMergeSeen}`);
+      say(c.meteredRuns ? `Spend, at API prices: ${dollars(c.usd)} over ${c.meteredRuns} metered run(s), ${dollars(c.usdPerRun ?? 0)} a run; ${c.reproducedBreaks} reproduced break(s)${c.usdPerBreak === null ? "" : `, ${dollars(c.usdPerBreak)} a break`}` : "Spend: no run has been metered yet");
+      say(`Budget limits hit: ${c.budgetWaits} agent(s) told to wait, ${c.budgetAsks} ask(s) past the cap, ${c.largeContextStarts} run(s) started in a large session`);
       return 0;
     }
     if (!saved) throw new UsageError("no run: begin with prudence start --spec <file>");
@@ -335,10 +338,34 @@ const commands: Record<string, Command> = {
       const found = noteLandings(root, state);
       sayLandings(found);
       note(root, { run: state.id, event: "ended", key: state.id });
+      const spent = readJson<Spend>(root, "spend.json");
+      if (spent?.run === state.id) note(root, { run: state.id, event: "spent", key: state.id, usd: Math.round(spent.usd * 100) / 100 });
       if (!found.merged && state.settled && movedSince(root, state.settled)) say("Warning: this run ends with commits that no verdict covered.");
       closeTrees(root);
       writeJson(root, "state.json", { ...state, active: false, ended: true });
       say(`Run ${state.id} ended.`);
+      return 0;
+    }
+    if (sub === "handoff") {
+      const spent = readJson<Spend>(root, "spend.json");
+      const last = readJson<Decision>(root, "decision.json");
+      const branch = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim();
+      const lines = [
+        `# Handoff for Aquinas run ${state.id}`, "",
+        "A fresh session can carry on from this note instead of re-reading the old conversation.", "",
+        `- Branch: ${branch}, judged against ${state.base}`,
+        `- Spec: ${state.spec}${state.review ? " (locked: review has started)" : ""}`,
+        `- Failed rounds: ${state.holds.length} of ${loadConfig(root).limits.rounds}`,
+        `- Last verdict: ${last?.run === state.id ? `${last.verdict.toUpperCase()}${last.reasons.length ? `, because ${last.reasons.join("; ")}` : ""}` : "none yet"}`,
+        `- Spent so far: ${spent?.run === state.id ? `about ${dollars(spent.usd)} at API prices` : "not metered"}`,
+        ...Object.entries(state.skips).map(([t, why]) => `- Skipped ${t}: ${why}`),
+        "", "## Next", "",
+        state.ended ? "The run has ended." : last?.run === state.id && last.verdict === "hold" ? "Fix what the last verdict names, then run `aquinas prudence review` and judge again." : "Run `aquinas prudence review`, judge, then `aquinas prudence decide`.",
+        "", "## Notes from the session", "", "(Add here only what the files above do not show: decisions the user made, and what was tried and failed.)", "",
+      ];
+      const file = path.join(root, RUN_DIR, "handoff.md");
+      fs.writeFileSync(file, lines.join("\n"));
+      say(`Wrote ${path.relative(root, file)}. Add what only this session knows, then start a fresh session and point it at that file.`);
       return 0;
     }
     if (sub === "review") {
@@ -353,10 +380,15 @@ const commands: Record<string, Command> = {
       const review = openReview(root, change, agents, fs.readFileSync(path.resolve(root, state.spec), "utf8"), config);
       writeJson(root, "state.json", { ...state, active: true, review, commits: onBranch(root, state) });
       note(root, { run: state.id, event: "review", key: `${review.id} ${new Date().toISOString()}` });
-      if (opts.json) { say(JSON.stringify({ base: review.from, fingerprint: review.fingerprint, judges: Object.fromEntries(agents.map((j) => [j, { folder: treePath(root, j), spec: lockedSpec(treePath(root, j)) }])) }, null, 2)); return 0; }
+      const model = (j: string): string | undefined => config.budget.models[j];
+      const at = config.budget.parallel;
+      if (opts.json) { say(JSON.stringify({ base: review.from, fingerprint: review.fingerprint, parallel: at, judges: Object.fromEntries(agents.map((j) => [j, { folder: treePath(root, j), spec: lockedSpec(treePath(root, j)), model: model(j) }])) }, null, 2)); return 0; }
       say(`Review of ${review.fingerprint.slice(0, 12)} is open and ${state.spec} is locked. Give each judge its own folder and this base:`);
       say(`  base: ${review.from}`);
-      for (const j of agents) say(`  ${j}: ${treePath(root, j)}\n    spec: ${lockedSpec(treePath(root, j))}`);
+      for (const j of agents) say(`  ${j}: ${treePath(root, j)}\n    spec: ${lockedSpec(treePath(root, j))}${model(j) ? `\n    model: ${model(j)}` : ""}`);
+      say(`Run at most ${at} judge(s) at once, and wait for all of them before replying.`);
+      // Saving money on the attacker is the false economy: it is where the bugs are found.
+      if (model("fortitude") && !/opus|fable|mythos/i.test(model("fortitude") ?? "")) say(`  note  fortitude runs on ${model("fortitude")}, which costs less but may miss breaks. Keep it only if a replay shows it finds as many.`);
       return 0;
     }
     if (sub === "accept-spec") {
@@ -400,7 +432,9 @@ const commands: Record<string, Command> = {
     if (strayed) { reasons.unshift("the commits since the last verdict do not hold what was judged; commit exactly that, or review again"); if (verdict === "ship") verdict = "hold"; }
     if (sub === "decide") {
       const rules = fresh.flatMap((r) => r.findings.map((f) => f.rule));
-      record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules });
+      const spent = readJson<Spend>(root, "spend.json");
+      const usd = spent?.run === state.id ? Math.round(spent.usd * 100) / 100 : undefined;
+      record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules, ...(usd === undefined ? {} : { usd }) });
       // Copies are kept only while a judge still has to report on this version.
       const judged = (t: string) => results[t]?.fingerprint === change.fingerprint && !results[t].incomplete;
       const done = judges.every((t) => judged(t) || state.skips[t]);
@@ -412,7 +446,12 @@ const commands: Record<string, Command> = {
       writeJson(root, "state.json", { ...state, holds, settled: next, commits: onBranch(root, state), judged: renew ? judgedNow(root, state, change.from, change.tree) : state.judged, active: verdict === "hold", review: state.review && { ...state.review, open: state.review.open && !done } });
     }
     if (opts.json) say(JSON.stringify({ verdict, reasons, base: change.base, fingerprint: change.fingerprint, rounds: holds.length }, null, 2));
-    else { say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}  against ${change.base}`); for (const r of reasons) say(`  - ${r}`); }
+    else {
+      say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}  against ${change.base}`);
+      for (const r of reasons) say(`  - ${r}`);
+      const spent = readJson<Spend>(root, "spend.json");
+      if (spent?.run === state.id) say(`  spent about ${dollars(spent.usd)} of ${dollars(config.budget.usd)}, at API prices${spent.guessed ? " (some models were priced by guess)" : ""}`);
+    }
     return EXIT[verdict];
   },
 
@@ -484,7 +523,44 @@ function touchesSpec(command: string, spec: string | undefined): boolean {
 }
 
 /** Claude Code hooks. They stay silent unless the repository has opted in with a config or a run. */
-interface HookInput { cwd?: string; stop_hook_active?: boolean; tool_input?: { file_path?: string; notebook_path?: string; command?: string } }
+interface HookInput {
+  cwd?: string; stop_hook_active?: boolean; transcript_path?: string; agent_transcript_path?: string; session_id?: string; agent_id?: string; tool_use_id?: string;
+  tool_input?: { file_path?: string; notebook_path?: string; command?: string; prompt?: string; subagent_type?: string };
+}
+
+/** A run started in a long session pays to re-read all of it on every turn. */
+function largeSession(input: HookInput, cwd: string): string | null {
+  const home = repoAt(cwd);
+  if (!home || !input.transcript_path) return null;
+  const { budget } = loadConfig(home);
+  const size = contextOf(input.transcript_path);
+  if (size < budget.handoff) return null;
+  // Noted only where Aquinas already keeps its run files, so that a warning never leaves new files behind.
+  if (fs.existsSync(path.join(home, RUN_DIR))) note(home, { run: `session ${input.session_id ?? path.basename(input.transcript_path)}`, event: "context-large", key: `${Math.round(size / 1000)}k` });
+  return `temperance: this session holds about ${Math.round(size / 1000)}k tokens of context, and every turn reads it again, so a run here costs more than in a fresh session. Consider running \`aquinas prudence handoff\` and starting a new session from its note. Allow this only to carry on here.`;
+}
+
+/** Before an agent starts during a run: wait if too many are running, and ask a human once the run is past its budget. */
+function agentGate(input: HookInput, cwd: string, deny: (r: string) => void, askUser: (r: string) => void): void {
+  const home = repoAt(cwd);
+  const run = home && openRun(home);
+  if (!home || !run) return;
+  const { budget } = loadConfig(home);
+  const spend = meter(home, loadSpend(home, run.id), input.transcript_path ? { [input.transcript_path]: "session" } : {}, budget.rates);
+  const key = input.tool_use_id ?? `${new Date().toISOString()} ${sha(input.tool_input?.prompt ?? "")}`;
+  const live = running(spend);
+  if (live.length >= budget.parallel) {
+    note(home, { run: run.id, event: "budget-wait", key });
+    deny(`temperance: ${live.length} agent(s) are already running in this run, and its budget allows ${budget.parallel} at once. Wait for them to finish, then start this one. Wait once for all of them and reply once, not after each.`);
+    return;
+  }
+  if (spend.usd >= budget.usd) {
+    note(home, { run: run.id, event: "budget-cap", key });
+    askUser(`temperance: this run has used about ${dollars(spend.usd)} of its ${dollars(budget.usd)} budget, at API prices. Another agent needs the user's yes. If they would rather save, stop and ask them; do not drop or downgrade the fortitude attacker, because a skipped judge rules out SHIP and a weaker one misses breaks.`);
+    return;
+  }
+  started(home, spend, { id: key, at: new Date().toISOString(), prompt: sha(input.tool_input?.prompt ?? ""), type: input.tool_input?.subagent_type });
+}
 function hook(kind: string | undefined): number {
   let input: HookInput;
   try { input = JSON.parse(fs.readFileSync(0, "utf8")) as HookInput; } catch { return 0; }
@@ -492,9 +568,23 @@ function hook(kind: string | undefined): number {
   const file = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
   const command = input.tool_input?.command ?? "";
   const askUser = (reason: string): void => say(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: reason } }));
+  const deny = (reason: string): void => say(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }));
   if (kind === "bash") {
     if (/\baccept-spec\b|\bprudence\s+start\b[^]*--reason/.test(command)) askUser("prudence: this accepts a changed spec and resets the failed rounds. Allow it only if you agree with the new spec.");
     else if (WRITES.test(command) && reposIn(command, cwd).some((r) => touchesSpec(command, lockedRun(r)?.spec))) askUser("prudence: this command may change the spec, which is locked because review has started. Changing it resets the review.");
+    else if (/\bprudence\s+start\b/.test(command)) { try { const big = largeSession(input, cwd); if (big) askUser(big); } catch { /* the meter must never block work */ } }
+    return 0;
+  }
+  // A broken meter must never stop an agent from starting, so every failure here lets it through.
+  if (kind === "agent") { try { agentGate(input, cwd, deny, askUser); } catch { /* let it start */ } return 0; }
+  if (kind === "agent-done") {
+    try {
+      const home = repoAt(cwd), run = home && openRun(home);
+      if (!home || !run) return 0;
+      const file = agentTranscript(input);
+      const spend = meter(home, loadSpend(home, run.id), { ...(input.transcript_path ? { [input.transcript_path]: "session" as const } : {}), ...(file ? { [file]: "agent" as const } : {}) }, loadConfig(home).budget.rates);
+      stopped(home, spend, promptOf(file));
+    } catch { /* nothing to record */ }
     return 0;
   }
   if (kind === "edit" && file) {
@@ -520,6 +610,7 @@ function hook(kind: string | undefined): number {
     return 0;
   }
   if (kind === "stop") {
+    try { const run = openRun(root); if (run && input.transcript_path) meter(root, loadSpend(root, run.id), { [input.transcript_path]: "session" }, loadConfig(root).budget.rates); } catch { /* the meter must never trap the session */ }
     if (input.stop_hook_active) return 0;
     try {
       const saved = openRun(root);

@@ -31,7 +31,7 @@ If the user gave no task and asked for the next item, take **one** item from the
 
    Save it where the project keeps specs, or in `specs/`. Requirements come from the user. Put anything you had to assume under a separate "Assumptions" heading without a label.
 3. Show the user the requirements and get a yes before building. If nobody can answer, state your assumptions and carry on.
-4. Run `aquinas prudence start --spec <file>`.
+4. Run `aquinas prudence start --spec <file>`. If the hook says this session is long, offer the user a fresh one: run `aquinas prudence handoff`, add to the note what only you know, and stop there if they agree.
 
 ## 2. Build
 
@@ -49,7 +49,11 @@ Judge the finished change, not a draft: every verdict is tied to the exact diff,
 4. The **fortitude** skill, using a fresh `fortitude-adversary` subagent.
 5. Each extra judge listed by `aquinas stations`, run in its own folder as its entry says. Save its SARIF in `.aquinas/run/`, then record it with `aquinas judge <name> --sarif <file>`.
 
-Run the subagents in parallel. Give each one the folder, spec and base that `review` printed, and nothing about how you built the change or why you think it works. If this host has no subagents, do each pass yourself from the diff and tell the user that the review was not independent.
+Give each subagent the folder, spec and base that `review` printed, and nothing about how you built the change or why you think it works. Start it on the model `review` names for it, if any. If this host has no subagents, do each pass yourself from the diff and tell the user that the review was not independent.
+
+Run at most as many judges at once as `review` says, in the background if the host allows it. Then wait once for all of them, without checking on each in turn, and reply once for the round. Every turn you take while they work re-reads this whole session, which costs more than the judges themselves.
+
+The budget hook may stop a judge from starting. If it says too many are running, wait for one to finish and start it then. If it says the run is past its budget, stop and ask the user whether to spend more. Never drop the fortitude judge, give it a cheaper model or shorten its instructions to stay within budget: that saves money by missing bugs, and a skipped judge rules out `SHIP` anyway.
 
 The spec is locked from here. If it has to change, stop and show the user the difference. Only when they agree, run `aquinas prudence accept-spec --reason "<what they said>"`. That resets the failed rounds, and every judge starts again.
 
@@ -71,7 +75,7 @@ After a set number of failed rounds, `HOLD` becomes `ASK`. More attempts are not
 
 ## 5. Form the habit
 
-Run `aquinas prudence habits` and `aquinas prudence counts`. Report any count above zero. If a finding has recurred across runs, propose the strongest fix that would stop it:
+Run `aquinas prudence habits` and `aquinas prudence counts`. Report any count above zero, and what the run cost. If a finding has recurred across runs, propose the strongest fix that would stop it:
 
 1. Structure: leave only one way to do it.
 2. A type, lint rule or CI check whose message names the fix.
