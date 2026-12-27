@@ -10,9 +10,9 @@ export type Skips = Partial<Record<string, string>>;
 export interface State { id: string; active: boolean; spec: string; specHash: string; base: string; skips: Skips; holds: string[]; ended?: boolean; from?: string; review?: Review; settled?: Settled; labels?: string[]; commits?: string[]; judged?: Judged[]; past?: Tracked[]; guards?: string[] }
 /** The last verdict that every judge contributed to. Deciding again without judging does not replace it. */
 export interface Settled { verdict: Verdict; fingerprint: string; tree: string; head: string; partial?: boolean; void?: boolean }
-export interface Decision { run: string; at: string; verdict: Verdict; fingerprint: string; reasons: string[]; rules: string[] }
+export interface Decision { run: string; at: string; verdict: Verdict; fingerprint: string; reasons: string[]; rules: string[]; usd?: number }
 /** Something a guard caught. "key" names the incident, so seeing it twice does not count it twice. */
-export interface Incident { run: string; event: "review" | "interference" | "spec-edited" | "spec-restored" | "spec-accepted" | "merged" | "ended"; key: string; at?: string; judge?: string; where?: "checkout" | "copy"; reason?: string; unreviewed?: number }
+export interface Incident { run: string; event: "review" | "interference" | "spec-edited" | "spec-restored" | "spec-accepted" | "merged" | "ended" | "spent" | "budget-wait" | "budget-cap" | "context-large"; key: string; at?: string; judge?: string; where?: "checkout" | "copy"; reason?: string; unreviewed?: number; usd?: number }
 interface Scales { judges: readonly string[]; results: Results; skips: Skips; fingerprint: string; specChanged: boolean; rounds: number; maxRounds: number }
 
 export const JUDGES: readonly Judge[] = ["temperance", "justice", "fortitude"];

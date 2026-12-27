@@ -260,5 +260,27 @@ export function counts(root: string) {
     merges: runs(of("merged")).size,
     unreviewedMerges: runs(of("merged").filter((e) => e.key === "unjudged" || (e.unreviewed ?? 0) > 0)).size,
     runsWithNoMergeSeen: [...runs(of("ended"))].filter((r) => !runs(of("merged")).has(r)).length,
+    ...spending(root),
+    budgetWaits: of("budget-wait").length,
+    budgetAsks: of("budget-cap").length,
+    largeContextStarts: of("context-large").length,
   };
+}
+
+/**
+ * What runs cost, and what the cost bought. A break counts when fortitude reproduced it with a command;
+ * one that survives a failed round is counted again, so fix it before judging again.
+ */
+export function spending(root: string) {
+  const usd = new Map<string, number>();
+  const found = new Map<string, number>();
+  for (const e of ledger(root)) {
+    if (!("event" in e)) found.set(e.run, (found.get(e.run) ?? 0) + e.rules.filter((r) => r === "fortitude/reproduced").length);
+    if (typeof e.usd === "number") usd.set(e.run, Math.max(usd.get(e.run) ?? 0, e.usd));
+  }
+  const total = [...usd.values()].reduce((a, b) => a + b, 0);
+  // Only metered runs, so that breaks found before the meter existed do not make breaks look cheap.
+  const breaks = [...usd.keys()].reduce((a, run) => a + (found.get(run) ?? 0), 0);
+  const round = (v: number): number => Math.round(v * 100) / 100;
+  return { meteredRuns: usd.size, usd: round(total), usdPerRun: usd.size ? round(total / usd.size) : null, reproducedBreaks: breaks, usdPerBreak: breaks ? round(total / breaks) : null };
 }
