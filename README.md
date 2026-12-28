@@ -1,6 +1,8 @@
 # Aquinas
 
-Four tools for judging changes written by coding agents, each named for a cardinal virtue.
+A harness for agent-led development: four tools, named for the cardinal virtues, that take work from spec to verdict.
+
+It runs inside your coding agent and does not replace it. The agent writes the code. Aquinas agrees the spec with you, limits size and spending, and has fresh judges check the result. The spending limit does not work in Claude Duet's cloud sessions yet, because they keep no Claude Code transcript to measure. In Claude Code, it also stops the agent once if it tries to finish a run with a change nobody has judged. The judges can check a change whoever wrote it, you included. It works on code changes in a Git repository.
 
 | Tool | Asks | Does |
 |---|---|---|
