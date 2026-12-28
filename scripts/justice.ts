@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { testedNothing } from "./circumspection.ts";
 import { finding, git, insideRepo, isObject, runShell, RUN_DIR, UsageError, type Finding, type Loose } from "./lib.ts";
 
 const REQ = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(?:\*\*)?\[?([A-Z][A-Z0-9]{0,7}-?\d+)\]?(?:\*\*)?\s*[:.)\-]?\s+(\S.*)$/;
@@ -37,6 +38,8 @@ function refute(root: string, e: unknown, specRel: string | null, pinned?: Pinne
     const r = runShell(root, e.run, 300);
     pinned?.restore();
     if (r.status !== 0) return `"${e.run}" exited ${r.status ?? "on a signal"}`;
+    const nothing = testedNothing(r.output);
+    if (nothing) return `"${e.run}" tested nothing: it says "${nothing}"`;
     return r.output.includes(e.output.trim()) ? null : `"${e.run}" did not print "${e.output}"`;
   }
   if (typeof e.file !== "string" || typeof e.quote !== "string") return "evidence needs file and quote, run and output, or absent";

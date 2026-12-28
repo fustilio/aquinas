@@ -146,5 +146,11 @@ export function agentTranscript(input: { transcript_path?: string; agent_transcr
   return path.join(dir, session, "subagents", `agent-${input.agent_id}.jsonl`);
 }
 
+/** What a run spent, or null when no transcript was there to measure it. Nothing measured is not nothing spent. */
+export function measured(root: string, run: string): Spend | null {
+  const s = readJson<Spend>(root, FILE);
+  return s?.run === run && s.tokens > 0 ? s : null;
+}
+
 export const dollars = (usd: number): string => `$${usd < 10 ? usd.toFixed(2) : usd.toFixed(0)}`;
 export const spendFile = (root: string): string => path.join(root, RUN_DIR, FILE);

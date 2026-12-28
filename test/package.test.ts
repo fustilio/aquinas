@@ -22,9 +22,20 @@ test("each skill names itself and points at a CLI that exists", () => {
   }
 });
 
+/** Later parts join this list: perseverance and magnanimity, for example, belong to fortitude. */
+const PARTS = { circumspection: "prudence" };
+test("each part of a virtue lives in that virtue's skill, and prudence says when to use it", () => {
+  for (const [part, virtue] of Object.entries(PARTS)) {
+    assert.ok(fs.existsSync(path.join(ROOT, "scripts", `${part}.ts`)));
+    assert.ok(!fs.existsSync(path.join(ROOT, "skills", part)), `${part} is a part of ${virtue}, not a skill of its own`);
+    assert.match(read(`skills/${virtue}/SKILL.md`), new RegExp(`^#+ ${part}$`, "im"));
+    assert.match(read("skills/prudence/SKILL.md"), new RegExp(`^\\| \\*\\*${part}\\*\\* \\| ${virtue} \\|`, "im"));
+  }
+});
+
 test("every rule the code can raise is documented", () => {
   const docs = read("docs/findings.md");
-  const code = ["temperance", "justice", "fortitude"].flatMap((t) => {
+  const code = ["temperance", "justice", "fortitude", ...Object.keys(PARTS)].flatMap((t) => {
     const src = read(`scripts/${t}.ts`);
     return [...src.matchAll(new RegExp(`"(${t}/[a-z-]+)"`, "g")), ...src.matchAll(/\bask\("([a-z-]+)"/g)].map(([, rule = ""]) => (rule.includes("/") ? rule : `${t}/${rule}`));
   });

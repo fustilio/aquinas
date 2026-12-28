@@ -18,7 +18,8 @@ export const STATIONS = ["intake", "build", "ship", "learn"] as const;
 export type Station = (typeof STATIONS)[number];
 /** A judge the team brings. "use" tells the agent how to run it; its SARIF is weighed like any other. */
 export interface CustomJudge { name: string; use: string }
-export interface Check { name: string; run: string; timeout?: number }
+/** "proof" is a pattern that the output must show. A number it captures must be above zero. */
+export interface Check { name: string; run: string; timeout?: number; proof?: string }
 export interface Config {
   budget: Budget;
   base?: string;
@@ -85,6 +86,15 @@ export function parseBudget(raw: unknown, where: string): Budget {
   return { usd: num("usd", false, 0.01), parallel: num("parallel", true, 1), handoff: num("handoff", true, 1000), models, rates };
 }
 
+/** A pattern that matches an empty output would prove nothing. */
+function parseProof(raw: unknown, where: string): string {
+  if (typeof raw !== "string" || !raw.trim()) throw new UsageError(`${where}: "proof" must be a pattern`);
+  let re: RegExp;
+  try { re = new RegExp(raw, "m"); } catch (e) { throw new UsageError(`${where}: "proof" is not a valid pattern: ${errorText(e)}`); }
+  if (re.test("")) throw new UsageError(`${where}: "proof" matches an empty output, so it would prove nothing`);
+  return raw;
+}
+
 export const DEFAULTS: Config = {
   limits: { files: 20, lines: 400, rounds: 3 },
   budget: parseBudget(undefined, CONFIG),
@@ -137,7 +147,7 @@ export function parseConfig(text: string, where = CONFIG): Config {
   const checks = list.map((c: unknown): Check => {
     if (!isObject(c) || typeof c.name !== "string" || typeof c.run !== "string") throw new UsageError(`${where}: each check needs "name" and "run"`);
     if (c.timeout !== undefined && !(typeof c.timeout === "number" && Number.isFinite(c.timeout) && c.timeout > 0)) throw new UsageError(`${where}: check "${c.name}" has an invalid timeout`);
-    return { name: c.name, run: c.run, timeout: c.timeout };
+    return { name: c.name, run: c.run, timeout: c.timeout, ...(c.proof === undefined ? {} : { proof: parseProof(c.proof, `${where}: check "${c.name}"`) }) };
   });
   const stations: Config["stations"] = {};
   if (raw.stations !== undefined && !isObject(raw.stations)) throw new UsageError(`${where}: "stations" must be an object`);
@@ -333,7 +343,7 @@ interface SarifResult {
   locations?: { physicalLocation?: { artifactLocation?: { uri?: string }; region?: { startLine?: number } } }[];
 }
 export interface SarifLog {
-  runs: { tool?: { driver?: { rules?: SarifRule[] }; extensions?: { rules?: SarifRule[] }[] }; properties?: Loose; results?: SarifResult[] }[];
+  runs: { tool?: { driver?: { rules?: SarifRule[] }; extensions?: { rules?: SarifRule[] }[] }; properties?: Loose; results?: SarifResult[]; invocations?: { executionSuccessful?: boolean }[] }[];
 }
 
 export function fromSarif(text: string, where: string): Finding[] {

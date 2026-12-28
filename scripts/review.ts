@@ -264,6 +264,8 @@ export function counts(root: string) {
     budgetWaits: of("budget-wait").length,
     budgetAsks: of("budget-cap").length,
     largeContextStarts: of("context-large").length,
+    emptyChecks: of("empty-check").length,
+    emptyCheckNames: Object.fromEntries([...Map.groupBy(of("empty-check"), (e) => e.key)].map(([name, es]) => [name, es.length])),
   };
 }
 
@@ -276,11 +278,12 @@ export function spending(root: string) {
   const found = new Map<string, number>();
   for (const e of ledger(root)) {
     if (!("event" in e)) found.set(e.run, (found.get(e.run) ?? 0) + e.rules.filter((r) => r === "fortitude/reproduced").length);
-    if (typeof e.usd === "number") usd.set(e.run, Math.max(usd.get(e.run) ?? 0, e.usd));
+    // Zero comes from versions that could not tell "nothing measured" from "nothing spent".
+    if (typeof e.usd === "number" && e.usd > 0) usd.set(e.run, Math.max(usd.get(e.run) ?? 0, e.usd));
   }
   const total = [...usd.values()].reduce((a, b) => a + b, 0);
   // Only metered runs, so that breaks found before the meter existed do not make breaks look cheap.
   const breaks = [...usd.keys()].reduce((a, run) => a + (found.get(run) ?? 0), 0);
   const round = (v: number): number => Math.round(v * 100) / 100;
-  return { meteredRuns: usd.size, usd: round(total), usdPerRun: usd.size ? round(total / usd.size) : null, reproducedBreaks: breaks, usdPerBreak: breaks ? round(total / breaks) : null };
+  return { meteredRuns: usd.size, unmeteredRuns: [...found.keys()].filter((r) => !usd.has(r)).length, usd: round(total), usdPerRun: usd.size ? round(total / usd.size) : null, reproducedBreaks: breaks, usdPerBreak: breaks ? round(total / breaks) : null };
 }

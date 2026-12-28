@@ -5,13 +5,14 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   compare, CONFIG, DEFAULTS, errorText, finding, fromSarif, git, insideRepo, loadConfig, parseConfig, readChange, readJson, repoRoot, resolveBase, RUN_DIR, sha, snapshot, STATIONS, toSarif, UsageError, VERSION, writeJson,
-  type Change, type Check, type Finding, type Loose,
+  type Change, type Check, type Finding, type Loose, type SarifLog,
 } from "./lib.ts";
 import { isProtected, temperance } from "./temperance.ts";
+import { unfinished } from "./circumspection.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
 import { justice, readSpec } from "./justice.ts";
 import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
-import { agentTranscript, contextOf, dollars, loadSpend, meter, promptOf, running, started, stopped, type Spend } from "./budget.ts";
+import { agentTranscript, contextOf, dollars, loadSpend, measured, meter, promptOf, running, started, stopped } from "./budget.ts";
 import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, noteMerge, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
 
 const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
@@ -56,6 +57,21 @@ function readText(root: string, file: string): string {
 
 function readInput(root: string, file: string): unknown {
   try { return JSON.parse(readText(root, file)); } catch (e) { throw e instanceof UsageError ? e : new UsageError(`${file} is not valid JSON: ${errorText(e)}`); }
+}
+
+/** What another tool found, and whether it ran at all. */
+function readSarif(root: string, file: string): { findings: Finding[]; empty: Finding[] } {
+  const text = readText(root, file);
+  return { findings: fromSarif(text, file), empty: unfinished(JSON.parse(text) as SarifLog, file) };
+}
+
+/** Counted once for each check in a run, however many rounds repeat it. */
+function noteEmpty(root: string, state: State | null, names: string[]): void {
+  if (state) for (const name of names) note(root, { run: state.id, event: "empty-check", key: name });
+}
+
+function sayQuiet(quiet: string[]): void {
+  if (quiet.length) say(`  note  passed on the exit code alone, without saying what was tested: ${quiet.join(", ")}`);
 }
 
 function context(opts: Options) {
@@ -228,25 +244,31 @@ const commands: Record<string, Command> = {
     if (opts.attack) { const r = reproduce(at, readInput(root, opts.attack), restore); findings.push(...r.kept); dropped = r.dropped; }
     const changed = new Set(change.files.map((f) => f.path));
     for (const file of opts.sarif ?? []) {
-      for (const f of fromSarif(readText(root, file), file)) {
+      const { findings: found, empty } = readSarif(root, file);
+      findings.push(...empty);
+      if (empty.length) noteEmpty(root, state, [path.basename(file)]);
+      for (const f of found) {
         if (f.file && path.isAbsolute(f.file)) f.file = insideRepo(at, f.file) ?? insideRepo(root, f.file) ?? f.file;
         if (!f.file || changed.has(f.file)) findings.push(f);
       }
     }
     // bar() has already noted whether the checkout moved, so do not count that again here.
     const room = state ? judgeTree(root, state, CHECKS, change.fingerprint) : at;
-    findings.push(...runChecks(room, config.checks));
+    const { findings: failed, quiet, caught } = runChecks(room, config.checks);
+    findings.push(...failed);
+    noteEmpty(root, state, caught);
     const altered = snapshot(room) !== change.tree;
     if (state) restoreTree(root, state, CHECKS);
     if (altered) {
       throw new UsageError("running the checks changed files in the repository, so no verdict would hold. Ignore their output in .gitignore, or stop them writing it");
     }
     const incomplete = opts.attack ? undefined : "nobody has tried to break the change; pass --attack <file>";
-    publish(root, "fortitude", findings, change, opts, { checks: config.checks.map((c) => c.name), dropped, ...(incomplete ? { incomplete } : {}) });
+    publish(root, "fortitude", findings, change, opts, { checks: config.checks.map((c) => c.name), quiet, dropped, ...(incomplete ? { incomplete } : {}) });
     if (!opts.json) {
       say(`fortitude: ${config.checks.length} check(s) run, ${findings.length} finding(s)${dropped.length ? `, ${dropped.length} unproven claim(s) dropped` : ""}`);
       show(findings);
       for (const d of dropped) say(`  dropped  ${d}`);
+      sayQuiet(quiet);
       if (state && !config.setup && findings.some((f) => f.rule === "fortitude/check-failed")) say(`  note  checks ran in ${path.relative(root, room)}. If they only lack installed files, set "setup" in ${CONFIG}`);
       if (!config.checks.length) say(`  note  no checks are configured in ${CONFIG}`);
       if (incomplete) say(`  note  incomplete: ${incomplete}`);
@@ -258,8 +280,10 @@ const commands: Record<string, Command> = {
     const known = loadConfig(repoRoot()).judges.map((j) => j.name);
     if (!name || !known.includes(name)) throw new UsageError(known.length ? `name one of your judges: ${known.join(", ")}` : `no judges are configured; add them under "judges" in ${CONFIG}`);
     if (!opts.sarif?.length) throw new UsageError(`judge ${name} needs --sarif <file>; an empty result is a valid pass`);
-    const { root, change } = bar(name, opts);
-    const findings = opts.sarif.flatMap((file) => fromSarif(readText(root, file), file));
+    const { root, change, state } = bar(name, opts);
+    const read = opts.sarif.map((file) => readSarif(root, file));
+    const findings = read.flatMap((r) => [...r.findings, ...r.empty]);
+    if (read.some((r) => r.empty.length)) noteEmpty(root, state, [name]);
     publish(root, name, findings, change, opts);
     if (!opts.json) { say(`${name}: ${findings.length} finding(s)`); show(findings); }
     return worst(findings);
@@ -327,7 +351,8 @@ const commands: Record<string, Command> = {
       say(`Spec edits after review started: ${c.specEditsAfterReview}`);
       say(`Runs merged with unreviewed work: ${c.unreviewedMerges} of ${c.merges} seen merged`);
       say(`Finished runs with no merge seen: ${c.runsWithNoMergeSeen}`);
-      say(c.meteredRuns ? `Spend, at API prices: ${dollars(c.usd)} over ${c.meteredRuns} metered run(s), ${dollars(c.usdPerRun ?? 0)} a run; ${c.reproducedBreaks} reproduced break(s)${c.usdPerBreak === null ? "" : `, ${dollars(c.usdPerBreak)} a break`}` : "Spend: no run has been metered yet");
+      say(`Checks that exited as a success but tested nothing: ${c.emptyChecks}${c.emptyChecks ? ` (${Object.entries(c.emptyCheckNames).map(([name, n]) => `${name} ${n}`).join(", ")})` : ""}`);
+      say(c.meteredRuns ? `Spend, at API prices: ${dollars(c.usd)} over ${c.meteredRuns} metered run(s), ${dollars(c.usdPerRun ?? 0)} a run; ${c.reproducedBreaks} reproduced break(s)${c.usdPerBreak === null ? "" : `, ${dollars(c.usdPerBreak)} a break`}${c.unmeteredRuns ? `; ${c.unmeteredRuns} run(s) not measured` : ""}` : `Spend: not measured${c.unmeteredRuns ? ` in any of ${c.unmeteredRuns} run(s)` : " yet"}`);
       say(`Budget limits hit: ${c.budgetWaits} agent(s) told to wait, ${c.budgetAsks} ask(s) past the cap, ${c.largeContextStarts} run(s) started in a large session`);
       return 0;
     }
@@ -338,8 +363,8 @@ const commands: Record<string, Command> = {
       const found = noteLandings(root, state);
       sayLandings(found);
       note(root, { run: state.id, event: "ended", key: state.id });
-      const spent = readJson<Spend>(root, "spend.json");
-      if (spent?.run === state.id) note(root, { run: state.id, event: "spent", key: state.id, usd: Math.round(spent.usd * 100) / 100 });
+      const spent = measured(root, state.id);
+      if (spent) note(root, { run: state.id, event: "spent", key: state.id, usd: Math.round(spent.usd * 100) / 100 });
       if (!found.merged && state.settled && movedSince(root, state.settled)) say("Warning: this run ends with commits that no verdict covered.");
       closeTrees(root);
       writeJson(root, "state.json", { ...state, active: false, ended: true });
@@ -347,7 +372,7 @@ const commands: Record<string, Command> = {
       return 0;
     }
     if (sub === "handoff") {
-      const spent = readJson<Spend>(root, "spend.json");
+      const spent = measured(root, state.id);
       const last = readJson<Decision>(root, "decision.json");
       const branch = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim();
       const lines = [
@@ -357,7 +382,7 @@ const commands: Record<string, Command> = {
         `- Spec: ${state.spec}${state.review ? " (locked: review has started)" : ""}`,
         `- Failed rounds: ${state.holds.length} of ${loadConfig(root).limits.rounds}`,
         `- Last verdict: ${last?.run === state.id ? `${last.verdict.toUpperCase()}${last.reasons.length ? `, because ${last.reasons.join("; ")}` : ""}` : "none yet"}`,
-        `- Spent so far: ${spent?.run === state.id ? `about ${dollars(spent.usd)} at API prices` : "not metered"}`,
+        `- Spent so far: ${spent ? `about ${dollars(spent.usd)} at API prices` : "not measured"}`,
         ...Object.entries(state.skips).map(([t, why]) => `- Skipped ${t}: ${why}`),
         "", "## Next", "",
         state.ended ? "The run has ended." : last?.run === state.id && last.verdict === "hold" ? "Fix what the last verdict names, then run `aquinas prudence review` and judge again." : "Run `aquinas prudence review`, judge, then `aquinas prudence decide`.",
@@ -432,8 +457,8 @@ const commands: Record<string, Command> = {
     if (strayed) { reasons.unshift("the commits since the last verdict do not hold what was judged; commit exactly that, or review again"); if (verdict === "ship") verdict = "hold"; }
     if (sub === "decide") {
       const rules = fresh.flatMap((r) => r.findings.map((f) => f.rule));
-      const spent = readJson<Spend>(root, "spend.json");
-      const usd = spent?.run === state.id ? Math.round(spent.usd * 100) / 100 : undefined;
+      const spent = measured(root, state.id);
+      const usd = spent ? Math.round(spent.usd * 100) / 100 : undefined;
       record(root, { run: state.id, at: new Date().toISOString(), verdict, fingerprint: change.fingerprint, reasons, rules, ...(usd === undefined ? {} : { usd }) });
       // Copies are kept only while a judge still has to report on this version.
       const judged = (t: string) => results[t]?.fingerprint === change.fingerprint && !results[t].incomplete;
@@ -449,8 +474,8 @@ const commands: Record<string, Command> = {
     else {
       say(`${verdict.toUpperCase()}  ${change.fingerprint.slice(0, 12)}  round ${holds.length} of ${config.limits.rounds}  against ${change.base}`);
       for (const r of reasons) say(`  - ${r}`);
-      const spent = readJson<Spend>(root, "spend.json");
-      if (spent?.run === state.id) say(`  spent about ${dollars(spent.usd)} of ${dollars(config.budget.usd)}, at API prices${spent.guessed ? " (some models were priced by guess)" : ""}`);
+      const spent = measured(root, state.id);
+      say(spent ? `  spent about ${dollars(spent.usd)} of ${dollars(config.budget.usd)}, at API prices${spent.guessed ? " (some models were priced by guess)" : ""}` : `  spending was not measured, so the ${dollars(config.budget.usd)} limit could not apply`);
     }
     return EXIT[verdict];
   },
@@ -484,13 +509,16 @@ const commands: Record<string, Command> = {
     // Judge a branch by the rules it started from, so it cannot loosen its own gate.
     const old = git(root, ["show", `${change.from}:${CONFIG}`], { allowFail: true });
     const config = old.status === 0 ? parseConfig(old.stdout, `${CONFIG} on the base branch`) : loadConfig(root);
-    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...runChecks(root, config.checks), ...unjudged(root, opts.pushed ? pushedCommits(root) : ["HEAD"])];
+    const checked = runChecks(root, config.checks);
+    noteEmpty(root, openRun(root), checked.caught);
+    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...checked.findings, ...unjudged(root, opts.pushed ? pushedCommits(root) : ["HEAD"])];
     if (opts.out) {
       fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });
       fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(toSarif("gate", findings, { fingerprint: change.fingerprint }), null, 2)}\n`);
     }
     say(`aquinas gate: ${findings.length} finding(s) against ${change.base}`);
     show(findings);
+    sayQuiet(checked.quiet);
     return findings.some((f) => f.level === "error" || (failOn === "warning" && f.level === "warning")) ? 1 : 0;
   },
 };

@@ -18,9 +18,9 @@ For Aquinas, the chief act of fortitude is endurance, not attack: standing firm 
 The script does three things:
 
 - **Reruns each reported break.** One that does not fail here, with the promised output, is dropped.
-- **Runs the project's own checks** from `.aquinas/config.json`. A failure holds the change.
+- **Runs the project's own checks** from `.aquinas/config.json`. A failure holds the change. A check that exits as a success but tested nothing is a `circumspection/` question, not a pass: make it run and rerun this command, or tell the user what went untested. Circumspection is a part of prudence, whose skill says more.
 - **Looks for gates made easier to pass.** These are questions for a human, because some relaxations are right.
 
 When a gate finding appears, read the hunk and ask whether the relaxation hides the failure it was added for. If it does, restore the gate and fix the code. If not, leave it for the human with a one-line reason. Never reword code to slip past the pattern.
 
-**Reply:** checks run and their results, reproduced breaks with their commands, gate questions, and how many claims were dropped.
+**Reply:** checks run and their results, any that tested nothing or passed on their exit code alone, reproduced breaks with their commands, gate questions, and how many claims were dropped.
