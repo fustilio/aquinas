@@ -1,4 +1,5 @@
 import path from "node:path";
+import { shown } from "./circumspection.ts";
 import { finding, isObject, runShell, tail, UsageError, type Change, type ChangedFile, type ChangedLine, type Check, type Finding } from "./lib.ts";
 
 const PROSE = /\.(md|mdx|txt|rst|adoc)$/i;
@@ -55,13 +56,20 @@ export function weakenedGates(change: Change): Finding[] {
   return out;
 }
 
-export function runChecks(root: string, checks: Check[]): Finding[] {
-  return checks.flatMap((c) => {
+/** "quiet" checks passed on their exit code alone. "caught" ones exited as a success without testing anything. */
+export function runChecks(root: string, checks: Check[]): { findings: Finding[]; quiet: string[]; caught: string[] } {
+  const findings: Finding[] = [], quiet: string[] = [], caught: string[] = [];
+  for (const c of checks) {
     const r = runShell(root, c.run, c.timeout);
-    if (r.status === 0) return [];
-    const how = r.timedOut ? "timed out" : `exited ${r.status ?? "on a signal"}`;
-    return [finding("fortitude/check-failed", "error", `Check "${c.name}" ${how}: ${c.run}\n${tail(r.output)}`)];
-  });
+    if (r.status === 0) {
+      const { how, why } = shown(c, r.output);
+      if (why) { findings.push(why); caught.push(c.name); } else if (how === "quiet") quiet.push(c.name);
+      continue;
+    }
+    const how = r.timedOut ? "timed out" : r.status === 126 || r.status === 127 ? `could not run (exited ${r.status})` : `exited ${r.status ?? "on a signal"}`;
+    findings.push(finding("fortitude/check-failed", "error", `Check "${c.name}" ${how}: ${c.run}\n${tail(r.output)}`));
+  }
+  return { findings, quiet, caught };
 }
 
 /** A reported break counts only if its command fails here, with the output the reporter promised. */

@@ -25,7 +25,7 @@ Add a judge for anything your team cares about that the built-in tools do not co
 2. Have it write [SARIF](https://sarifweb.azurewebsites.net/). An `error` holds the change, a `warning` asks a human, and a `note` is only recorded.
 3. `prudence` records the result with `aquinas judge <name> --sarif <file>`.
 
-The smallest useful file looks like this. An empty `results` list is a pass.
+The smallest useful file looks like this. An empty `results` list is a pass. A file with no `runs`, or whose `invocations` say `"executionSuccessful": false`, is not: it becomes a question.
 
 ```json
 {
@@ -45,6 +45,12 @@ Once listed, a judge must run on every change. If it has not, or if the change w
 **Judge or check?** If a command can decide, put it under `checks`, where the pre-push gate runs it too. Use a judge when the decision needs a model or a tool that writes SARIF.
 
 Each judge you add gets its own folder from `prudence review`, like the built-in ones.
+
+**Show that a check ran.** A check can succeed because it found nothing to test. Aquinas spots the usual wordings, such as `0 tests`. For your own scripts, name the `proof` their output must show. A number it captures must be above zero:
+
+```json
+{ "name": "accessibility", "run": "npm run a11y", "proof": "of (\\d+) stories" }
+```
 
 ## Setup
 

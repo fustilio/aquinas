@@ -61,6 +61,7 @@ HOLD  bf6177bc8f03  round 1 of 3  against origin/main
 
 - **The author does not judge.** `justice` and `fortitude` run as fresh subagents that never hear the author's reasoning.
 - **Claims are checked.** A script opens each quoted file and reruns each command. A requirement without proof fails, and a break that does not reproduce is dropped.
+- **A pass must show it ran.** A check that succeeds because it found no browser or no tests becomes a question, never a pass. This is circumspection, a part of prudence.
 - **Each judge has its own copy.** `prudence review` gives every judge a separate Git worktree of the pinned change, so nothing moves while it works.
 - **The spec is locked.** Once review starts, changing the spec needs your yes, resets the rounds and discards earlier results.
 - **Verdicts expire.** Each one is tied to the exact files. Any later commit cancels `SHIP`, and the pre-push gate stops it.
@@ -82,7 +83,7 @@ In Claude Code, hooks add force. Two ask you before the agent edits a protected 
   "protect": [".github/workflows/**", "infra/**"],
   "checks": [
     { "name": "types", "run": "npm run typecheck" },
-    { "name": "test", "run": "npm test", "timeout": 900 }
+    { "name": "test", "run": "npm test", "timeout": 900, "proof": "tests (\\d+)" }
   ]
 }
 ```
@@ -96,6 +97,8 @@ Every key is optional, including `budget`:
 ```
 
 `usd` is the spend per run, at API prices, before an agent needs your yes. On a subscription the figure is not a bill, but it tracks how fast the run uses your limit. `parallel` is how many agents may run at once, `handoff` the session size in tokens that suggests a fresh session, and `models` the model each judge starts on. `justice` checks quoted evidence, so it starts on Sonnet; `fortitude` keeps the session's model unless you set one. Prices for current models are built in; add `rates` to set your own, in dollars per million tokens.
+
+A check's `proof` is a pattern its output must show, and a number it captures must be above zero.
 
 `base` means that branch on `origin` when there is one, so a stale local copy does no harm. The config file itself is always protected. Lockfiles and snapshots do not count towards size; change that with `uncounted`.
 
@@ -147,12 +150,13 @@ Everything runs on your machine, with no hosted CI, credits or model calls. If y
 - **Some late changes are still missed.** A merge is not seen if its commits lost their label, for example in a squash merge that dropped the commit messages; `prudence counts` shows how many finished runs have no merge seen. Git keeps no record of which commits a rebase or fast-forward landed together, so an unlabelled commit that lands that way is not noticed. A spec edited in one run is accepted again after an unrelated run in between.
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
 - **Costs are estimates.** The meter reads Claude Code's transcripts, prices them at API rates and cannot see other tools. Two agents that stop at the same moment can record their costs out of order, and an agent that stops without the hook seeing it counts as running for 45 minutes.
+- **A silent check is trusted.** A check that says nothing about what it tested passes on its exit code, and is listed as such.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.
 
 ## What comes next
 
-The four cardinal virtues are a proof of concept. Aquinas also describes parts of each virtue, such as foresight and caution within prudence. Those may become smaller tools later, once these four have proved useful.
+The four cardinal virtues are a proof of concept. Aquinas also describes parts of each virtue, such as foresight and caution within prudence. The first is circumspection. Each part lives in the skill of its virtue, and `prudence` decides when to use it. Others may follow where they prove useful.
 
 ## Credits
 
