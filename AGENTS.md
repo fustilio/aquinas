@@ -11,6 +11,7 @@
 | All manifests share one version and description | `test/package.test.ts` |
 | A judge that a team adds must run, and cannot replace a built-in one | `test/aquinas.test.ts` |
 | A check that tested nothing is never a pass | `test/circumspection.test.ts` |
+| A kept proof has failed on its bug and passed on the fix. Any other failure of it is a question, never a pass | `test/perseverance.test.ts` |
 | A part of a virtue has its own script and lives in that virtue's skill. Prudence says when to use it | `test/package.test.ts` |
 | Aquinas names slots, never the tools that fill them, and never takes an API key | Review |
 | Gate rules stay warnings, because some relaxations are right | Review |

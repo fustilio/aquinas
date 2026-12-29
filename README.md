@@ -64,6 +64,7 @@ HOLD  bf6177bc8f03  round 1 of 3  against origin/main
 - **The author does not judge.** `justice` and `fortitude` run as fresh subagents that never hear the author's reasoning.
 - **Claims are checked.** A script opens each quoted file and reruns each command. A requirement without proof fails, and a break that does not reproduce is dropped.
 - **A pass must show it ran.** A check that succeeds because it found no browser or no tests becomes a question, never a pass. This is circumspection, a part of prudence.
+- **A fixed bug stays fixed.** The script that proved a break is saved, even after a `HOLD`. Once the bug is fixed, it moves to `.aquinas/kept/`, is committed with the fix and runs on every later change. This is perseverance, a part of fortitude.
 - **Each judge has its own copy.** `prudence review` gives every judge a separate Git worktree of the pinned change, so nothing moves while it works.
 - **The spec is locked.** Once review starts, changing the spec needs your yes, resets the rounds and discards earlier results.
 - **Verdicts expire.** Each one is tied to the exact files. Any later commit cancels `SHIP`, and the pre-push gate stops it.
@@ -140,7 +141,7 @@ An agent can ignore a skill. To check every push, whoever makes it, install the 
 node /path/to/aquinas/scripts/aquinas.ts gate --install
 ```
 
-It adds a Git pre-push hook that runs `temperance`, the gate checks in `fortitude`, and your configured `checks`. It also stops commits made after the last verdict. It uses the config the branch started from, so a branch cannot loosen its own rules. Failing checks stop the push; questions are only shown. If you already have a hook, it leaves yours alone and prints the line to add.
+It adds a Git pre-push hook that runs `temperance`, the gate checks in `fortitude`, the kept proofs and your configured `checks`. It also stops commits made after the last verdict. It uses the config the branch started from, so a branch cannot loosen its own rules. Failing checks stop the push; questions are only shown. If you already have a hook, it leaves yours alone and prints the line to add.
 
 The same command adds `commit-msg`, `prepare-commit-msg` and `applypatch-msg` hooks. During a run, they add a line such as `Aquinas-Run: 20260101T000000Z-1a2b` to each commit message. The gate and `prudence counts` use that label to recognise a run's commits after an amend, a rebase or a squash merge. **Everything you commit in a checkout while a run is open counts as that run's work**, so end the run first, or use another worktree, for anything unrelated.
 
@@ -153,12 +154,13 @@ Everything runs on your machine, with no hosted CI, credits or model calls. If y
 - **A quote shows that code exists, not that it works.** Prefer evidence that runs.
 - **Costs are estimates.** The meter reads Claude Code's transcripts, prices them at API rates and cannot see other tools. Two agents that stop at the same moment can record their costs out of order, and an agent that stops without the hook seeing it counts as running for 45 minutes.
 - **A silent check is trusted.** A check that says nothing about what it tested passes on its exit code, and is listed as such.
+- **Kept proofs are scripts that an agent wrote**, and they run on your machine at each review and push, as tests do. Read them before you merge them, and note that in a public repository they show how the bug was triggered.
 - **The gate rules are text patterns.** They will miss some cases and question some innocent ones.
 - **It has no evidence of better outcomes yet.** The script is tested. How well agents follow the skills has not been measured.
 
 ## What comes next
 
-The four cardinal virtues are a proof of concept. Aquinas also describes parts of each virtue, such as foresight and caution within prudence. The first is circumspection. Each part lives in the skill of its virtue, and `prudence` decides when to use it. Others may follow where they prove useful.
+The four cardinal virtues are a proof of concept. Aquinas also describes parts of each virtue, such as foresight and caution within prudence. The first two are circumspection and perseverance. Each part lives in the skill of its virtue, and `prudence` decides when to use it. Others may follow where they prove useful.
 
 ## Credits
 

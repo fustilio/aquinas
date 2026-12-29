@@ -1,5 +1,6 @@
 import path from "node:path";
 import { shown } from "./circumspection.ts";
+import { KEPT } from "./perseverance.ts";
 import { finding, isObject, runShell, tail, UsageError, type Change, type ChangedFile, type ChangedLine, type Check, type Finding } from "./lib.ts";
 
 const PROSE = /\.(md|mdx|txt|rst|adoc)$/i;
@@ -23,6 +24,7 @@ export function weakenedGates(change: Change): Finding[] {
   const ask = (rule: string, msg: string, f: ChangedFile, line?: number): void => { out.push(finding(`fortitude/${rule}`, "warning", msg, f.path, line)); };
   const testsTouched = change.files.some((f) => TEST.test(f.path) && !SNAPSHOT.test(f.path));
   for (const f of change.files) {
+    if (f.path.startsWith(`${KEPT}/`)) continue;
     const isTest = TEST.test(f.path) || TEST.test(f.oldPath);
     if (SNAPSHOT.test(f.path)) {
       if (f.status !== "added" && !testsTouched) ask("snapshot-accepted", "Snapshot changed and no test did. Is the new output right, or only accepted?", f, f.added[0]?.line);
@@ -73,9 +75,9 @@ export function runChecks(root: string, checks: Check[]): { findings: Finding[];
 }
 
 /** A reported break counts only if its command fails here, with the output the reporter promised. */
-export function reproduce(root: string, report: unknown, restore?: () => void): { kept: Finding[]; dropped: string[] } {
+export function reproduce(root: string, report: unknown, restore?: () => void): { kept: Finding[]; dropped: string[]; breaks: { title: string; run: string; output: string }[] } {
   if (!isObject(report) || !Array.isArray(report.findings)) throw new UsageError('the attack report needs a "findings" list (it may be empty)');
-  const kept: Finding[] = [], dropped: string[] = [];
+  const kept: Finding[] = [], dropped: string[] = [], breaks: { title: string; run: string; output: string }[] = [];
   for (const [i, raw] of report.findings.entries()) {
     const f: unknown = raw;
     const need = (k: "title" | "run" | "output"): string => {
@@ -89,8 +91,9 @@ export function reproduce(root: string, report: unknown, restore?: () => void): 
     restore?.();
     const couldNotRun = r.status === 126 || r.status === 127;
     const real = r.status !== 0 && !couldNotRun && !r.timedOut && r.output.includes(output.trim());
+    if (real) breaks.push({ title, run, output });
     if (real) kept.push(finding("fortitude/reproduced", "error", `${title}\nReproduce: ${run}`, typeof file === "string" ? path.posix.normalize(file) : undefined, typeof line === "number" ? line : undefined));
     else dropped.push(`${title} (${r.status === 0 ? "the command passed" : r.timedOut ? "the command timed out" : couldNotRun ? "the command could not run" : "the promised output did not appear"})`);
   }
-  return { kept, dropped };
+  return { kept, dropped, breaks };
 }

@@ -14,6 +14,7 @@ Each virtue has parts. A part lives in the skill of its virtue, and prudence say
 | Part | Of | Asks | Use it |
 |---|---|---|---|
 | **Circumspection** | prudence | Did this check really run here? | Before you pay for judges, and again before `decide` |
+| **Perseverance** | fortitude | Does what was fixed stay fixed? | After fixing a proven break, before you judge again |
 
 `aquinas` below means `node "${CLAUDE_PLUGIN_ROOT}/scripts/aquinas.ts"`. If that path was not filled in, use `../../scripts/aquinas.ts` relative to this file. Run it from the repository being changed.
 
@@ -82,7 +83,7 @@ Run `aquinas prudence decide` and do what it says.
 | Verdict | Do this |
 |---|---|
 | `SHIP` | Hand it to the `ship` station. With none set, report it, and commit, push or open a pull request only if the user asked for that. |
-| `HOLD` | Fix the cause and judge again. Never weaken a test, a check or the config to clear a finding. |
+| `HOLD` | Fix the cause. If a break was reproduced, use perseverance: run `aquinas fortitude keep` and see that its proof now passes. Then judge again. Never weaken a test, a check or the config to clear a finding. |
 | `ASK` | Stop. Give the user each question, your recommendation and what happens either way. |
 
 The verdict covers exactly the files that were judged. **Any later commit cancels it, however small, including a fix the user asked for after an `ASK`.** Go back to step 3. Immediately before you push, merge or hand over, run `aquinas prudence status` and continue only on `SHIP`; if a pull request is being merged, its head must be your `HEAD`. After the merge, run `git fetch` and `aquinas prudence end`.
