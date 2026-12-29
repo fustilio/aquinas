@@ -1,9 +1,10 @@
 import { CONFIG, finding, matches, type Change, type Config, type Finding } from "./lib.ts";
+import { KEPT } from "./perseverance.ts";
 
 /** Is this more than we need? Size, and paths that need a human's say. */
 export function temperance(change: Change, config: Config) {
   const out: Finding[] = [];
-  const counted = change.files.filter((f) => !matches(f.path, config.uncounted));
+  const counted = change.files.filter((f) => !matches(f.path, [...config.uncounted, `${KEPT}/**`]));
   const lines = counted.reduce((n, f) => n + f.added.length + f.removed.length, 0);
   const { files: maxFiles, lines: maxLines } = config.limits;
   if (counted.length > maxFiles) out.push(finding("temperance/too-many-files", "warning", `${counted.length} files changed; the limit is ${maxFiles}. Split the change or ask a human.`));

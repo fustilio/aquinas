@@ -10,6 +10,7 @@ import {
 import { isProtected, temperance } from "./temperance.ts";
 import { unfinished } from "./circumspection.ts";
 import { reproduce, runChecks, weakenedGates } from "./fortitude.ts";
+import { capture, changedProofs, keepFixed, KEPT, persevere, wait, waiting, type Named } from "./perseverance.ts";
 import { justice, readSpec } from "./justice.ts";
 import { bench, habits, ledger, loadResults, movedSince, note, record, resultFile, specChanged, treeOf, weigh, type Decision, type Settled, type State } from "./prudence.ts";
 import { agentTranscript, contextOf, dollars, loadSpend, measured, meter, promptOf, running, started, stopped } from "./budget.ts";
@@ -29,6 +30,8 @@ const HELP = `aquinas ${VERSION}: a harness for agent-led development
   aquinas justice --report <file>                check a judge's report and its evidence
   aquinas fortitude [--attack <file>] [--sarif <file>...]
                                                  weakened gates, your checks, reproduced breaks
+  aquinas fortitude keep                         turn the proof of each fixed bug into a check
+  aquinas fortitude set-aside <proof> --reason <why>   give one up, once the user has agreed
   aquinas judge <name> --sarif <file>            record the result of a judge you added
   aquinas stations                               the tools this repository plugs in
   aquinas gate [--base <ref>] [--out <file>] [--fail-on error|warning]
@@ -68,6 +71,18 @@ function readSarif(root: string, file: string): { findings: Finding[]; empty: Fi
 /** Counted once for each check in a run, however many rounds repeat it. */
 function noteEmpty(root: string, state: State | null, names: string[]): void {
   if (state) for (const name of names) note(root, { run: state.id, event: "empty-check", key: name });
+}
+const noteProofs = (root: string, state: State | null, event: "proof-kept" | "bug-returned", names: string[]): void => { if (state) for (const key of names) note(root, { run: state.id, event, key }); };
+
+/** This run's proofs that still wait for a fix. Without a run, those that no run claims. */
+const openProofs = (root: string, state: State | null): Named[] => waiting(root).filter((p) => (state && p.by ? (state.labels ?? [state.id]).includes(p.by) : !state && !p.by));
+
+/** Keeping comes before the review is pinned, so that the judges see the proofs and they are committed with the fix. */
+function keepProofs(root: string, state: State | null, quiet = false): number {
+  const { kept, left } = keepFixed(root, openProofs(root, state));
+  noteProofs(root, state, "proof-kept", kept.map((p) => p.name));
+  if (!quiet) for (const l of [...kept.map((p) => `Kept as a check: ${p.title}\n  ${KEPT}/${p.name}. Commit it with the fix.`), ...left.map((l) => `Not kept: ${l}`)]) say(l);
+  return left.length;
 }
 
 function sayQuiet(quiet: string[]): void {
@@ -237,11 +252,28 @@ const commands: Record<string, Command> = {
     return worst(findings);
   },
 
-  fortitude(_, opts) {
+  fortitude([sub, name], opts) {
+    if (sub === "keep") { const root = repoRoot(); return keepProofs(root, openRun(root)) ? 1 : 0; }
+    if (sub === "set-aside") {
+      const root = repoRoot(), open = openProofs(root, openRun(root)), p = open.find((o) => o.name === name);
+      if (!p) throw new UsageError(open.length ? `name one of: ${open.map((o) => o.name).join(", ")}` : "no proof is waiting for a fix");
+      if (!opts.reason?.trim()) throw new UsageError("set-aside needs --reason, saying what the user agreed to");
+      wait(root, { ...p, aside: opts.reason.trim() });
+      say(`${p.title}: set aside. It stays a question for a human, so the verdict cannot be "ship" in this run.`);
+      return 0;
+    }
+    if (sub) throw new UsageError(`unknown fortitude command: ${sub}`);
     const { root, config, change, state, at, restore } = bar("fortitude", opts);
-    const findings = weakenedGates(change);
-    let dropped: string[] = [];
-    if (opts.attack) { const r = reproduce(at, readInput(root, opts.attack), restore); findings.push(...r.kept); dropped = r.dropped; }
+    const findings = [...weakenedGates(change), ...changedProofs(change)];
+    // bar() has already noted whether the checkout moved, so do not count that again here.
+    const room = state ? judgeTree(root, state, CHECKS, change.fingerprint) : at;
+    const reset = state ? () => restoreTree(root, state, CHECKS) : undefined;
+    let dropped: string[] = [], saved: Named[] = [];
+    if (opts.attack) {
+      const r = reproduce(at, readInput(root, opts.attack), restore);
+      findings.push(...r.kept); dropped = r.dropped;
+      saved = capture(root, at, room, r.breaks, state?.id, reset);
+    }
     const changed = new Set(change.files.map((f) => f.path));
     for (const file of opts.sarif ?? []) {
       const { findings: found, empty } = readSarif(root, file);
@@ -252,23 +284,25 @@ const commands: Record<string, Command> = {
         if (!f.file || changed.has(f.file)) findings.push(f);
       }
     }
-    // bar() has already noted whether the checkout moved, so do not count that again here.
-    const room = state ? judgeTree(root, state, CHECKS, change.fingerprint) : at;
+    const proofs = persevere(root, room, (state ? openProofs(root, state) : []).filter((p) => !saved.some((s) => s.name === p.name)), reset);
+    findings.push(...proofs.findings);
+    noteProofs(root, state, "bug-returned", proofs.back);
     const { findings: failed, quiet, caught } = runChecks(room, config.checks);
     findings.push(...failed);
     noteEmpty(root, state, caught);
     const altered = snapshot(room) !== change.tree;
-    if (state) restoreTree(root, state, CHECKS);
+    reset?.();
     if (altered) {
       throw new UsageError("running the checks changed files in the repository, so no verdict would hold. Ignore their output in .gitignore, or stop them writing it");
     }
     const incomplete = opts.attack ? undefined : "nobody has tried to break the change; pass --attack <file>";
     publish(root, "fortitude", findings, change, opts, { checks: config.checks.map((c) => c.name), quiet, dropped, ...(incomplete ? { incomplete } : {}) });
     if (!opts.json) {
-      say(`fortitude: ${config.checks.length} check(s) run, ${findings.length} finding(s)${dropped.length ? `, ${dropped.length} unproven claim(s) dropped` : ""}`);
+      say(`fortitude: ${config.checks.length} check(s) run, ${findings.length} finding(s)${proofs.ran ? `, ${proofs.ran} kept proof(s) rerun` : ""}${dropped.length ? `, ${dropped.length} unproven claim(s) dropped` : ""}`);
       show(findings);
       for (const d of dropped) say(`  dropped  ${d}`);
-      sayQuiet(quiet);
+      for (const p of saved) say(p.stuck ? `  note  the proof cannot become a check, because ${p.stuck}: ${p.title}` : `  saved  ${p.title}\n        Once it is fixed, "aquinas fortitude keep" makes the proof a lasting check.`);
+      sayQuiet([...quiet, ...proofs.quiet]);
       if (state && !config.setup && findings.some((f) => f.rule === "fortitude/check-failed")) say(`  note  checks ran in ${path.relative(root, room)}. If they only lack installed files, set "setup" in ${CONFIG}`);
       if (!config.checks.length) say(`  note  no checks are configured in ${CONFIG}`);
       if (incomplete) say(`  note  incomplete: ${incomplete}`);
@@ -352,6 +386,7 @@ const commands: Record<string, Command> = {
       say(`Runs merged with unreviewed work: ${c.unreviewedMerges} of ${c.merges} seen merged`);
       say(`Finished runs with no merge seen: ${c.runsWithNoMergeSeen}`);
       say(`Checks that exited as a success but tested nothing: ${c.emptyChecks}${c.emptyChecks ? ` (${Object.entries(c.emptyCheckNames).map(([name, n]) => `${name} ${n}`).join(", ")})` : ""}`);
+      say(`Proven breaks kept as checks: ${c.proofsKept}; fixed bugs caught coming back: ${c.bugsReturned}`);
       say(c.meteredRuns ? `Spend, at API prices: ${dollars(c.usd)} over ${c.meteredRuns} metered run(s), ${dollars(c.usdPerRun ?? 0)} a run; ${c.reproducedBreaks} reproduced break(s)${c.usdPerBreak === null ? "" : `, ${dollars(c.usdPerBreak)} a break`}${c.unmeteredRuns ? `; ${c.unmeteredRuns} run(s) not measured` : ""}` : `Spend: not measured${c.unmeteredRuns ? ` in any of ${c.unmeteredRuns} run(s)` : " yet"}`);
       say(`Budget limits hit: ${c.budgetWaits} agent(s) told to wait, ${c.budgetAsks} ask(s) past the cap, ${c.largeContextStarts} run(s) started in a large session`);
       return 0;
@@ -365,6 +400,8 @@ const commands: Record<string, Command> = {
       note(root, { run: state.id, event: "ended", key: state.id });
       const spent = measured(root, state.id);
       if (spent) note(root, { run: state.id, event: "spent", key: state.id, usd: Math.round(spent.usd * 100) / 100 });
+      const lost = openProofs(root, state).filter((p) => !p.aside);
+      if (lost.length) say(`Warning: ${lost.length} proven break(s) of this run never became a check: ${lost.map((p) => p.title).join("; ")}`);
       if (!found.merged && state.settled && movedSince(root, state.settled)) say("Warning: this run ends with commits that no verdict covered.");
       closeTrees(root);
       writeJson(root, "state.json", { ...state, active: false, ended: true });
@@ -397,6 +434,7 @@ const commands: Record<string, Command> = {
       if (isOver(state)) throw new UsageError("this run is over: begin another with prudence start");
       if (noticeSpecEdit(root, state)) { say(`ASK  ${state.spec} changed after the run began. Show the user what changed. If they agree, run accept-spec, then review again.`); return 2; }
       const config = loadConfig(root);
+      keepProofs(root, state, opts.json);
       const change = readChange(root, state.base);
       if (change.empty) throw new UsageError(`nothing to judge: no changes against ${change.base}`);
       const agents = bench(config.judges).filter((j) => j !== "temperance");
@@ -511,14 +549,16 @@ const commands: Record<string, Command> = {
     const config = old.status === 0 ? parseConfig(old.stdout, `${CONFIG} on the base branch`) : loadConfig(root);
     const checked = runChecks(root, config.checks);
     noteEmpty(root, openRun(root), checked.caught);
-    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...checked.findings, ...unjudged(root, opts.pushed ? pushedCommits(root) : ["HEAD"])];
+    const proofs = persevere(root, root, []);
+    noteProofs(root, openRun(root), "bug-returned", proofs.back);
+    const findings = [...temperance(change, config).findings, ...weakenedGates(change), ...changedProofs(change), ...proofs.findings, ...checked.findings, ...unjudged(root, opts.pushed ? pushedCommits(root) : ["HEAD"])];
     if (opts.out) {
       fs.mkdirSync(path.dirname(path.resolve(opts.out)), { recursive: true });
       fs.writeFileSync(path.resolve(opts.out), `${JSON.stringify(toSarif("gate", findings, { fingerprint: change.fingerprint }), null, 2)}\n`);
     }
     say(`aquinas gate: ${findings.length} finding(s) against ${change.base}`);
     show(findings);
-    sayQuiet(checked.quiet);
+    sayQuiet([...checked.quiet, ...proofs.quiet]);
     return findings.some((f) => f.level === "error" || (failOn === "warning" && f.level === "warning")) ? 1 : 0;
   },
 };

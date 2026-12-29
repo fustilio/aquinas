@@ -265,6 +265,8 @@ export function counts(root: string) {
     budgetAsks: of("budget-cap").length,
     largeContextStarts: of("context-large").length,
     emptyChecks: of("empty-check").length,
+    proofsKept: of("proof-kept").length,
+    bugsReturned: of("bug-returned").length,
     emptyCheckNames: Object.fromEntries([...Map.groupBy(of("empty-check"), (e) => e.key)].map(([name, es]) => [name, es.length])),
   };
 }

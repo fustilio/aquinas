@@ -22,8 +22,8 @@ test("each skill names itself and points at a CLI that exists", () => {
   }
 });
 
-/** Later parts join this list: perseverance and magnanimity, for example, belong to fortitude. */
-const PARTS = { circumspection: "prudence" };
+/** Later parts join this list: magnanimity, for example, belongs to fortitude. */
+const PARTS = { circumspection: "prudence", perseverance: "fortitude" };
 test("each part of a virtue lives in that virtue's skill, and prudence says when to use it", () => {
   for (const [part, virtue] of Object.entries(PARTS)) {
     assert.ok(fs.existsSync(path.join(ROOT, "scripts", `${part}.ts`)));
