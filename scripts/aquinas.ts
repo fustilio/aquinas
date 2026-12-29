@@ -15,7 +15,7 @@ import { bench, habits, ledger, loadResults, movedSince, note, record, resultFil
 import { agentTranscript, contextOf, dollars, loadSpend, measured, meter, promptOf, running, started, stopped } from "./budget.ts";
 import { CHECKS, closeTrees, counts, holdsRun, isPublished, judgedNow, judgeTree, LABEL, lockedSpec, noteLandings, noteMerge, onBranch, openReview, restoreTree, track, treePath } from "./review.ts";
 
-const HELP = `aquinas ${VERSION}: four tools for judging agent-written changes
+const HELP = `aquinas ${VERSION}: a harness for agent-led development
 
   aquinas init                                   write ${CONFIG}
   aquinas prudence start --spec <file>           begin a run

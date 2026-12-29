@@ -2,7 +2,7 @@
   "name": "aquinas",
   "displayName": "Aquinas",
   "version": "0.5.0",
-  "description": "Four tools for judging agent-written changes, named for the cardinal virtues: prudence decides, justice checks the spec, fortitude tries to break it, temperance keeps it small.",
+  "description": "A harness for agent-led development: prudence takes work from spec to verdict, justice checks it against the spec, fortitude tries to break it, temperance keeps it within limits.",
   "author": {
     "name": "Francis Lee",
     "url": "https://github.com/fustilio"
