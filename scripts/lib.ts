@@ -6,7 +6,7 @@ import path from "node:path";
 
 export const RUN_DIR = ".aquinas/run";
 export const CONFIG = ".aquinas/config.json";
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 
 export class UsageError extends Error {}
 
