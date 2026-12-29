@@ -1,6 +1,6 @@
 {
   "name": "aquinas",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "A harness for agent-led development: prudence takes work from spec to verdict, justice checks it against the spec, fortitude tries to break it, temperance keeps it within limits.",
